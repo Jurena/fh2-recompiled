@@ -26,6 +26,7 @@ done
 UI_SHADERS=$RAIZ/sdk/src/ui/shaders
 NATIVO_SHADERS=$RAIZ/app/src/nativo/shaders
 for src in "$UI_SHADERS"/hdr_output.ps.glsl "$UI_SHADERS"/hdr_ui_mask.ps.glsl \
+           "$UI_SHADERS"/guest_output_sgsr_ps.glsl \
            "$UI_SHADERS"/frame_gen_luma.ps.glsl "$UI_SHADERS"/frame_gen_search.ps.glsl \
            "$UI_SHADERS"/frame_gen_interpolate.ps.glsl "$UI_SHADERS"/frame_gen_copy.ps.glsl \
            "$UI_SHADERS"/frame_gen_median.ps.glsl "$UI_SHADERS"/frame_gen_motion.ps.glsl \
@@ -33,6 +34,7 @@ for src in "$UI_SHADERS"/hdr_output.ps.glsl "$UI_SHADERS"/hdr_ui_mask.ps.glsl \
   name=$(basename "$src" .ps.glsl)_ps
   case "$src" in
     "$NATIVO_SHADERS"/*) out=$NATIVO_SHADERS/$name.h ;;
+    *_ps.glsl) name=$(basename "$src" .glsl); out=$UI_SHADERS/vulkan_spirv/$name.h ;;
     *) out=$UI_SHADERS/vulkan_spirv/$name.h ;;
   esac
   {

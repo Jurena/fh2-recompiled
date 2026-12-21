@@ -22,6 +22,9 @@
 #include <rex/runtime.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
+#if REX_PLATFORM_LINUX || REX_PLATFORM_ANDROID || REX_PLATFORM_MAC
+#include <pthread.h>
+#endif
 
 namespace rex::runtime {
 
@@ -35,8 +38,17 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
 }  // namespace
 
 static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
-  REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
-            ctx.last_indirect_target);
+  ThreadState* ts = ThreadState::Get();
+  uint32_t thread_id = ts ? ts->thread_id() : 0;
+  char thread_name[64] = "unknown";
+#if REX_PLATFORM_LINUX || REX_PLATFORM_ANDROID || REX_PLATFORM_MAC
+  pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+#endif
+  REX_FATAL(
+      "Call to invalid or unregistered function at guest address 0x{:08X} "
+      "(lr=0x{:08X}, r3=0x{:016X}, r4=0x{:016X}, thread_id=0x{:08X}, thread='{}')",
+      ctx.last_indirect_target, static_cast<uint32_t>(ctx.lr), ctx.r3.u64, ctx.r4.u64,
+      thread_id, thread_name);
 }
 
 PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {

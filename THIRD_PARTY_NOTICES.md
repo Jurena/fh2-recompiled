@@ -51,6 +51,7 @@ ReXGlue SDK v0.10.0.
 | [Material Components for Android](https://github.com/material-components/material-components-android) | Apache-2.0 |
 | [libadrenotools](https://github.com/bylaws/libadrenotools) by Billy Laws, with linkernsbypass (custom Vulkan drivers on Android), stored whole in `sdk/thirdparty/libadrenotools` as in nfsmw-android: it is not part of ReXGlue SDK | BSD-2-Clause |
 | [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) v1.3.0 (commit `02d0374`) by hy300leosquizz and the ZeroFG contributors (Vulkan 1.3 multi-frame generation engine), vendored in `sdk/thirdparty/zerofg` | Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0; both license files retained) |
+| [Snapdragon Game Super Resolution (SGSR v1)](https://github.com/SnapdragonGameStudios/snapdragon-gsr) by Qualcomm Innovation Center, Inc. (`sdk/src/ui/shaders/guest_output_sgsr_ps.glsl`) | BSD-3-Clause |
 
 ### ZeroFG
 

@@ -130,8 +130,7 @@ final class InGameMenuOverlay {
 
         // 3. Frame Gen (On / Off)
         boolean fgOn = actions.isFrameGenEnabled();
-        container.addView(sectionLabel(context, actions.isRestartPending()
-                ? "FRAME GEN (RESTART REQUIRED)" : "FRAME GEN (ZEROFG 1.3)"));
+        container.addView(sectionLabel(context, "FRAME GEN (ZEROFG 1.3 \u00B7 LIVE)"));
         LinearLayout fgRow = new LinearLayout(context);
         fgRow.setOrientation(LinearLayout.HORIZONTAL);
         Button fgOff = pillButton(context, "Off", !fgOn, v -> {

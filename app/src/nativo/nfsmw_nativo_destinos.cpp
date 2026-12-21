@@ -1682,9 +1682,7 @@ class DestinosVulkan final : public DestinosNativos, public ContextoDestinos {
    * samples one up to a few frames later, on the same queue. Only while present_frame_gen is on.
    */
   void Fh2VelocidadAntesDeDibujar(const PeticionDibujo& p) {
-    if (fh2_velocidad_activa_ < 0) {
-      fh2_velocidad_activa_ = REXCVAR_GET(present_frame_gen) ? 1 : 0;
-    }
+    fh2_velocidad_activa_ = rex::ui::IsFrameGenEnabledLive() ? 1 : 0;
     if (!fh2_velocidad_activa_ || !p.registros) {
       return;
     }
@@ -3014,7 +3012,7 @@ class DestinosVulkan final : public DestinosNativos, public ContextoDestinos {
     fh2_hdr_base_escena_ = UINT32_MAX;
     // present_frame_gen uses the mask too: the HUD of the frame in the middle is the current frame's, not
     // interpolated (the game's velocity is the scene's under it, and the minimap turns instead of moving).
-    fh2_hdr_mascara_activa_ = rex::ui::vulkan::GetHdrOutputState().hud_mask || REXCVAR_GET(present_frame_gen);
+    fh2_hdr_mascara_activa_ = rex::ui::vulkan::GetHdrOutputState().hud_mask || rex::ui::IsFrameGenEnabledLive();
     // present_frame_gen: this frame's velocity, if the game drew one.
     if (fh2_velocidad_pendiente_) {
       Fh2CopiarVelocidad();

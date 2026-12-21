@@ -27,12 +27,12 @@ import java.util.List;
  * 1. Shared/public storage (no root needed): jogos/ForzaHorizon2, fh2_shaders.nfsp,
  *    auto-backups/exports in jogos/ForzaHorizon2-saves*, and jogos/fh2-logs.
  * 2. Manual backup/export folder picked by the user (ACTION_OPEN_DOCUMENT_TREE).
- * 3. Optional root-assisted read from /data/user/0/com.forzahorizon2.android/files/fh2/{user,cache}.
+ * 3. Optional root-assisted read from /data/user/0/com.forzahorizon2.android/files/fh2/user (and user/cache).
  */
 final class LegacyImporter {
     private static final String TAG = "FH2Import";
     private static final String UPSTREAM_USER_DIR = "/data/user/0/com.forzahorizon2.android/files/fh2/user";
-    private static final String UPSTREAM_CACHE_DIR = "/data/user/0/com.forzahorizon2.android/files/fh2/cache";
+    private static final String UPSTREAM_CACHE_DIR = "/data/user/0/com.forzahorizon2.android/files/fh2/user/cache";
 
     interface Callback {
         void onComplete(String summary);
@@ -119,12 +119,14 @@ final class LegacyImporter {
             }
         }
 
-        // 4. Shader Pipeline (nfsmw_nativo_pipelines.bin in manual folder or root)
+        // 4. Shader Pipeline (nfsmw_nativo_pipelines.bin lives in user/cache/)
         if (manualFolder != null && manualFolder.isDirectory()) {
             File p1 = new File(manualFolder, "nfsmw_nativo_pipelines.bin");
-            File p2 = new File(manualFolder, "cache/nfsmw_nativo_pipelines.bin");
-            File p3 = new File(manualFolder, "fh2/cache/nfsmw_nativo_pipelines.bin");
-            for (File cand : new File[] {p1, p2, p3}) {
+            File p2 = new File(manualFolder, "user/cache/nfsmw_nativo_pipelines.bin");
+            File p3 = new File(manualFolder, "fh2/user/cache/nfsmw_nativo_pipelines.bin");
+            File p4 = new File(manualFolder, "cache/nfsmw_nativo_pipelines.bin");
+            File p5 = new File(manualFolder, "fh2/cache/nfsmw_nativo_pipelines.bin");
+            for (File cand : new File[] {p1, p2, p3, p4, p5}) {
                 if (cand.isFile()) {
                     d.pipelineFile = cand;
                     d.pipelineBytes = cand.length();
@@ -323,7 +325,7 @@ final class LegacyImporter {
             }
             if (wantPipeline && d.pipelineFile != null) {
                 try {
-                    File dst = new File(AppPaths.cacheRoot(context), "nfsmw_nativo_pipelines.bin");
+                    File dst = new File(AppPaths.userRoot(context), "cache/nfsmw_nativo_pipelines.bin");
                     if (d.pipelineFromRoot) {
                         copyRootFile(d.pipelineFile.getAbsolutePath(), dst);
                     } else {

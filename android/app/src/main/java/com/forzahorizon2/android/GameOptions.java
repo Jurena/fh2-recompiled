@@ -747,7 +747,7 @@ final class GameOptions {
         String scaling = get(context, SCALING);
         // Off: the typed render scale shown as it is, no upscaling filter (nearest sampling: 160x90 is blocky).
         args.add("--present_nearest=" + "off".equals(scaling));
-        if (!"cas".equals(scaling) && !"fsr".equals(scaling)) scaling = "bilinear";
+        if (!"cas".equals(scaling) && !"fsr".equals(scaling) && !"sgsr".equals(scaling)) scaling = "bilinear";
         args.add("--present_effect=" + scaling);
         // Extra CAS/RCAS sharpness on top of the effect's own (0 keeps the SDK default).
         int sharpness;

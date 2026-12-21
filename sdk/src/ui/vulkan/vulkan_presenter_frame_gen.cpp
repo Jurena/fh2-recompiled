@@ -180,7 +180,7 @@ uint32_t LevelSize(uint32_t guest_size, uint32_t level) {
 }  // namespace
 
 bool VulkanPresenter::IsFrameGenAvailable() const {
-  return REXCVAR_GET(present_frame_gen) && !frame_gen_.failed;
+  return rex::ui::IsFrameGenEnabledLive() && !frame_gen_.failed;
 }
 
 int32_t VulkanPresenter::FrameGenMultiplier() const {
@@ -189,7 +189,7 @@ int32_t VulkanPresenter::FrameGenMultiplier() const {
   }
 #if defined(REX_HAS_ZEROFG) && REX_HAS_ZEROFG
   if (frame_gen_.zerofg_active) {
-    return std::clamp(REXCVAR_GET(present_frame_gen_multiplier), 2, 4);
+    return std::clamp(rex::ui::GetFrameGenMultiplierLive(), 2, 4);
   }
 #endif
   return 2;
@@ -559,9 +559,9 @@ bool VulkanPresenter::FrameGenInitialize() {
       zinfo.vulkan.get_instance_proc_addr =
           vulkan_device_->vulkan_instance()->functions().vkGetInstanceProcAddr;
       const uint32_t requested_mult =
-          uint32_t(std::clamp(REXCVAR_GET(present_frame_gen_multiplier), 2, 4));
-      const uint32_t ctx_count =
-          std::max(uint32_t(PaintContext::kSubmissionCount), requested_mult + 1);
+          uint32_t(std::clamp(rex::ui::GetFrameGenMultiplierLive(), 2, 4));
+      // Always allocate 5 frame contexts so live 2x <-> 3x <-> 4x switching never recreates ZeroFG.
+      const uint32_t ctx_count = 5;
       zinfo.mode = zerofg::Mode::kReallyZero;
       zinfo.backend = zerofg::Backend::kAuto;
       zinfo.frame_context_count = ctx_count;
@@ -669,6 +669,7 @@ void VulkanPresenter::FrameGenShutdown() {
   fg.zerofg_height = 0;
   fg.zerofg_frame_context_count = 0;
   fg.zerofg_ctx_counter = 0;
+  fg.zerofg_generation = 0;
   fg.multiplier = 2;
 #endif
   util::DestroyAndNullHandle(dfn.vkDestroyQueryPool, device, fg.timestamps);
@@ -713,6 +714,16 @@ bool VulkanPresenter::FrameGenEnsureSize(VkCommandBuffer command_buffer, uint32_
   FrameGen& fg = frame_gen_;
   if (!fg.initialized && !FrameGenInitialize()) {
     return false;
+  }
+  const uint32_t live_gen = rex::ui::g_frame_gen_generation.load(std::memory_order_acquire);
+  if (live_gen != fg.zerofg_generation) {
+    // Discard stale history after live Off -> On toggle so we never interpolate across a gap.
+    fg.history_sequence = 0;
+    fg.luma_sequence[0] = 0;
+    fg.luma_sequence[1] = 0;
+    fg.output_sequence = 0;
+    fg.game_motion_sequence = 0;
+    fg.zerofg_generation = live_gen;
   }
   if (fg.width == width && fg.height == height) {
     return true;

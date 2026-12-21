@@ -73,6 +73,13 @@ class Window;
 // Images presented to the surface since the start, real and present_frame_gen's alike, for the frame rate the
 // screen shows (the Android overlay reads it; the game's own rate counts its Swaps).
 extern std::atomic<uint64_t> g_presented_frames;
+// Live frame generation overrides (-1 / 0 = unset, fall back to cvars).
+extern std::atomic<int32_t> g_frame_gen_enabled_live;
+extern std::atomic<int32_t> g_frame_gen_multiplier_live;
+extern std::atomic<uint32_t> g_frame_gen_generation;
+bool IsFrameGenEnabledLive();
+int32_t GetFrameGenMultiplierLive();
+void SetFrameGenLive(bool enabled, int32_t multiplier);
 
 class UIDrawContext {
  public:
@@ -233,6 +240,8 @@ class Presenter {
    public:
     enum class Effect {
       kBilinear,
+      // Qualcomm Snapdragon Game Super Resolution v1 (single-pass spatial upscaler).
+      kSgsr,
 #if defined(REX_HAS_FIDELITYFX_SDK)
       kCas,
       // AMD FidelityFX Super Resolution upsampling, Contrast Adaptive
@@ -485,6 +494,7 @@ class Presenter {
   enum class GuestOutputPaintEffect {
     kBilinear,
     kBilinearDither,
+    kSgsr,
 #if defined(REX_HAS_FIDELITYFX_SDK)
     kCasSharpen,
     kCasSharpenDither,
@@ -504,6 +514,7 @@ class Presenter {
       // Dithering is never performed in intermediate passes because it may be
       // interpreted as features by the subsequent passes.
       case GuestOutputPaintEffect::kBilinearDither:
+      case GuestOutputPaintEffect::kSgsr:
 #if defined(REX_HAS_FIDELITYFX_SDK)
       case GuestOutputPaintEffect::kCasSharpenDither:
       case GuestOutputPaintEffect::kCasResampleDither:
@@ -603,6 +614,35 @@ class Presenter {
       const std::pair<uint32_t, uint32_t>& output_size = flow.effect_output_sizes[effect_index];
       output_size_inv[0] = 1.0f / float(output_size.first);
       output_size_inv[1] = 1.0f / float(output_size.second);
+    }
+  };
+
+  struct SgsrConstants {
+    int32_t output_offset[2];
+    float output_size_inv[2];
+    float input_size[2];
+    float input_size_inv[2];
+    float edge_sharpness;
+
+    void Initialize(const GuestOutputPaintFlow& flow, size_t effect_index,
+                    const GuestOutputPaintConfig& config) {
+      flow.GetEffectOutputOffset(effect_index, output_offset[0], output_offset[1]);
+      uint32_t input_width, input_height;
+      flow.GetEffectInputSize(effect_index, input_width, input_height);
+      const std::pair<uint32_t, uint32_t>& output_size = flow.effect_output_sizes[effect_index];
+      output_size_inv[0] = 1.0f / float(output_size.first);
+      output_size_inv[1] = 1.0f / float(output_size.second);
+      input_size[0] = float(input_width);
+      input_size[1] = float(input_height);
+      input_size_inv[0] = 1.0f / float(input_width);
+      input_size_inv[1] = 1.0f / float(input_height);
+#if defined(REX_HAS_FIDELITYFX_SDK)
+      // Map SHARPNESS slider [0, 1] onto Qualcomm's documented SGSR v1 range [1.0, 2.0].
+      edge_sharpness = 1.0f + config.GetCasAdditionalSharpness();
+#else
+      (void)config;
+      edge_sharpness = 1.5f;
+#endif
     }
   };
 
@@ -946,6 +986,8 @@ class Presenter {
   void PaintThreadMain();
   // Only from the UI thread, when switching to kGuestOutputThreadImmediately.
   void StartPaintThreadFromUIThread();
+  // Lazy start from RefreshGuestOutput when Frame Gen is toggled On live.
+  void StartPaintThreadIfNeededForFrameGen();
   // (ShutdownPaintThread is above, among the protected members: the derived destructor calls it.)
   // From the game thread: mark and wake. It neither paints nor waits for anyone.
   void RequestPaintFromPaintThread();
@@ -1056,7 +1098,9 @@ class Presenter {
   // name; the rest is under paint_thread_mutex_. `paint_thread_activo_` is the only thing the game
   // thread checks to know whether there is anyone to notify.
   std::unique_ptr<rex::thread::Thread> paint_thread_;
+  std::mutex paint_thread_lifecycle_mutex_;
   std::atomic<bool> paint_thread_activo_{false};
+  std::atomic<bool> paint_thread_gave_up_{false};
   std::mutex paint_thread_mutex_;
   std::condition_variable paint_thread_signal_;
   /*
@@ -1082,6 +1126,8 @@ class Presenter {
   std::chrono::steady_clock::time_point frame_gen_last_arrival_{};
   double frame_gen_interval_ms_ = 1000.0 / 30.0;
   uint64_t frame_gen_log_counter_ = 0;
+  uint32_t frame_gen_seen_generation_ = 0;
+  int32_t frame_gen_seen_multiplier_ = 0;
   // The pace that came out (PaintFromPaintThread), for the log: [0] middle -> real, [1] real -> next middle.
   struct FrameGenPace {
     double sum = 0.0;

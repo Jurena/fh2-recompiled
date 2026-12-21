@@ -168,8 +168,7 @@ REXCVAR_DEFINE_INT32(present_hilo_prioridad, 0x2C, "UI/Presenter",
 REXCVAR_DEFINE_BOOL(present_frame_gen, false, "UI/Presenter",
                     "Generar un fotograma intermedio entre cada dos del juego (30 FPS del juego -> 60 en "
                     "la pantalla). Usa el hilo propio del presentador. Va mejor con el juego limitado a "
-                    "30 FPS y la pantalla a 60 Hz o mas")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+                    "30 FPS y la pantalla a 60 Hz o mas");
 /*
  * When the real frame is presented: this much before the middle of the measured interval between guest
  * frames. With FIFO the present waits for its vblank anyway; the margin only keeps the real frame from
@@ -182,8 +181,7 @@ REXCVAR_DEFINE_DOUBLE(present_frame_gen_margen_ms, 1.0, "UI/Presenter",
 
 REXCVAR_DEFINE_INT32(present_frame_gen_multiplier, 2, "UI/Presenter",
                      "present_frame_gen: multiplicador de fotogramas ZeroFG 1.3 (2 = 2x, 3 = 3x, 4 = 4x)")
-    .range(2, 4)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .range(2, 4);
 
 REXCVAR_DEFINE_BOOL(present_letterbox, true, "UI/Presenter",
                     "Enable letterboxing for non-native aspect ratios");
@@ -198,8 +196,8 @@ REXCVAR_DEFINE_INT32(present_safe_area_y, 90, "UI/Presenter",
 
 #if defined(REX_HAS_FIDELITYFX_SDK)
 REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
-                      "Guest output effect: bilinear, cas, fsr, fsr2, fsr3")
-    .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3"})
+                      "Guest output effect: bilinear, sgsr, cas, fsr, fsr2, fsr3")
+    .allowed({"bilinear", "sgsr", "cas", "fsr", "fsr2", "fsr3"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
@@ -228,8 +226,9 @@ REXCVAR_DEFINE_STRING(
     .allowed({"auto", "nativeaa", "quality", "balanced", "performance", "ultra_performance"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #else
-REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter", "Guest output effect: bilinear")
-    .allowed({"bilinear"})
+REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
+                      "Guest output effect: bilinear, sgsr")
+    .allowed({"bilinear", "sgsr"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 #endif
 
@@ -248,6 +247,9 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
   std::string lowered = effect_name;
   std::transform(lowered.begin(), lowered.end(), lowered.begin(),
                  [](unsigned char c) { return char(std::tolower(c)); });
+  if (lowered == "sgsr") {
+    return GuestOutputPaintConfig::Effect::kSgsr;
+  }
 #if defined(REX_HAS_FIDELITYFX_SDK)
   if (lowered == "cas") {
     return GuestOutputPaintConfig::Effect::kCas;
@@ -788,6 +790,13 @@ bool Presenter::RefreshGuestOutput(
    * the paint thread holds the whole time it paints (see presenter.h). Taking it here would block for
    * the same milliseconds again and achieve nothing.
    */
+  if (!paint_thread_activo_.load(std::memory_order_acquire) &&
+      !paint_thread_gave_up_.load(std::memory_order_acquire) &&
+      IsFrameGenEnabledLive() &&
+      paint_mode_fast_.load(std::memory_order_acquire) ==
+          PaintMode::kGuestOutputThreadImmediately) {
+    StartPaintThreadIfNeededForFrameGen();
+  }
   if (paint_thread_activo_.load(std::memory_order_acquire) &&
       paint_mode_fast_.load(std::memory_order_acquire) ==
           PaintMode::kGuestOutputThreadImmediately) {
@@ -850,6 +859,7 @@ void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConf
       new_config.GetCasAdditionalSharpness()) {
     modified = true;
     if (new_config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
+        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kSgsr ||
         new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
         new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
         new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
@@ -1207,6 +1217,11 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
   uint32_t output_width_clamped = std::min(output_width, max_rt_width);
   uint32_t output_height_clamped = std::min(output_height, max_rt_height);
 
+  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kSgsr) {
+    assert_true(flow.effect_count < flow.effects.size());
+    flow.effect_output_sizes[flow.effect_count] = std::make_pair(output_width, output_height);
+    flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kSgsr;
+  }
 #if defined(REX_HAS_FIDELITYFX_SDK)
   if (config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
       config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
@@ -1690,6 +1705,38 @@ bool Presenter::InSurfaceOnMonitorFromUIThread() const {
 }
 
 std::atomic<uint64_t> g_presented_frames{0};
+std::atomic<int32_t> g_frame_gen_enabled_live{-1};
+std::atomic<int32_t> g_frame_gen_multiplier_live{0};
+std::atomic<uint32_t> g_frame_gen_generation{0};
+
+bool IsFrameGenEnabledLive() {
+  const int32_t live = g_frame_gen_enabled_live.load(std::memory_order_acquire);
+  if (live >= 0) {
+    return live != 0;
+  }
+  return REXCVAR_GET(present_frame_gen);
+}
+
+int32_t GetFrameGenMultiplierLive() {
+  const int32_t live = g_frame_gen_multiplier_live.load(std::memory_order_acquire);
+  if (live >= 2 && live <= 4) {
+    return live;
+  }
+  return std::clamp(REXCVAR_GET(present_frame_gen_multiplier), 2, 4);
+}
+
+void SetFrameGenLive(bool enabled, int32_t multiplier) {
+  const int32_t clamped = std::clamp(multiplier, 2, 4);
+  const bool was_enabled = IsFrameGenEnabledLive();
+  g_frame_gen_multiplier_live.store(clamped, std::memory_order_release);
+  g_frame_gen_enabled_live.store(enabled ? 1 : 0, std::memory_order_release);
+  if (enabled && !was_enabled) {
+    g_frame_gen_generation.fetch_add(1, std::memory_order_acq_rel);
+  }
+  rex::cvar::SetFlagByName("present_frame_gen", enabled ? "true" : "false");
+  rex::cvar::SetFlagByName("present_frame_gen_multiplier", std::to_string(clamped));
+  REXLOG_INFO("[presentador] frame gen live: {} ({}x)", enabled ? "ON" : "OFF", clamped);
+}
 
 Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   assert_false(execute_ui_drawers && !is_in_ui_thread_paint_);
@@ -1768,7 +1815,11 @@ void Presenter::ContarBucleReconexion(PaintResult result) {
 
 void Presenter::StartPaintThreadFromUIThread() {
   // present_frame_gen needs this thread: it waits half a frame between its two presents.
-  if (paint_thread_ || !(REXCVAR_GET(present_hilo_propio) || REXCVAR_GET(present_frame_gen))) {
+  if (!(REXCVAR_GET(present_hilo_propio) || IsFrameGenEnabledLive())) {
+    return;
+  }
+  std::lock_guard<std::mutex> lifecycle_lock(paint_thread_lifecycle_mutex_);
+  if (paint_thread_ || paint_thread_gave_up_.load(std::memory_order_acquire)) {
     return;
   }
   {
@@ -1791,22 +1842,33 @@ void Presenter::StartPaintThreadFromUIThread() {
       uint32_t(REXCVAR_GET(present_hilo_prioridad)));
 }
 
+void Presenter::StartPaintThreadIfNeededForFrameGen() {
+  std::lock_guard<std::mutex> paint_mode_mutex_lock(paint_mode_mutex_);
+  if (paint_mode_ == PaintMode::kGuestOutputThreadImmediately) {
+    StartPaintThreadFromUIThread();
+  }
+}
+
 void Presenter::ShutdownPaintThread() {
-  if (!paint_thread_) {
-    return;
-  }
-  // First stop receiving new signals, then wake it up so it sees the exit flag.
-  paint_thread_activo_.store(false, std::memory_order_release);
+  std::unique_ptr<rex::thread::Thread> thread;
   {
-    std::lock_guard<std::mutex> lock(paint_thread_mutex_);
-    paint_thread_shutdown_ = true;
-    paint_thread_libre_.notify_all();  // nobody may be left waiting when it stops
-    // Always signal with the lock held: deciding to sleep and signaling without the lock is what
-    // hung the vertex copy thread (see docs/platform-notes.md, Threads).
-    paint_thread_signal_.notify_all();
+    std::lock_guard<std::mutex> lifecycle_lock(paint_thread_lifecycle_mutex_);
+    if (!paint_thread_) {
+      return;
+    }
+    // First stop receiving new signals, then wake it up so it sees the exit flag.
+    paint_thread_activo_.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(paint_thread_mutex_);
+      paint_thread_shutdown_ = true;
+      paint_thread_libre_.notify_all();  // nobody may be left waiting when it stops
+      // Always signal with the lock held: deciding to sleep and signaling without the lock is what
+      // hung the vertex copy thread (see docs/platform-notes.md, Threads).
+      paint_thread_signal_.notify_all();
+    }
+    thread = std::move(paint_thread_);
   }
-  rex::thread::Wait(paint_thread_.get(), false);
-  paint_thread_.reset();
+  rex::thread::Wait(thread.get(), false);
   REXLOG_INFO("Presenter: hilo de presentacion parado ({} avisos, {} pintados, {} descartados)",
               paint_thread_avisos_, paint_thread_pintados_, paint_thread_descartados_);
 }
@@ -1922,6 +1984,7 @@ void Presenter::RequestPaintFromPaintThread() {
   }
   // The log, outside the lock.
   if (rendirse && paint_thread_activo_.exchange(false)) {
+    paint_thread_gave_up_.store(true, std::memory_order_release);
     REXLOG_WARN(
         "[presentador] el hilo propio no da abasto: el juego lleva esperandole {:.2f} ms de media por "
         "fotograma, por encima del limite. Se apaga y se vuelve a presentar desde el hilo del juego, "
@@ -1993,7 +2056,22 @@ void Presenter::PaintFromPaintThread() {
    * the smoothed interval between guest frames, followed by the real frame. ZeroFG 1.3 reuses the
    * per-pair optical flow for phases > 0 when previous/current sequence match.
    */
-  if (REXCVAR_GET(present_frame_gen) && IsFrameGenAvailable()) {
+  if (IsFrameGenEnabledLive() && IsFrameGenAvailable()) {
+    const uint32_t fg_gen = g_frame_gen_generation.load(std::memory_order_acquire);
+    const int32_t mult = std::clamp(FrameGenMultiplier(), 2, 4);
+    if (fg_gen != frame_gen_seen_generation_) {
+      frame_gen_seen_generation_ = fg_gen;
+      frame_gen_last_arrival_ = {};
+      frame_gen_last_real_done_ = {};
+      frame_gen_pace_[0] = {};
+      frame_gen_pace_[1] = {};
+    }
+    if (mult != frame_gen_seen_multiplier_) {
+      frame_gen_seen_multiplier_ = mult;
+      frame_gen_last_real_done_ = {};
+      frame_gen_pace_[0] = {};
+      frame_gen_pace_[1] = {};
+    }
     const auto arrival = std::chrono::steady_clock::now();
     const double since_last_ms =
         frame_gen_last_arrival_ == std::chrono::steady_clock::time_point{}
@@ -2004,7 +2082,6 @@ void Presenter::PaintFromPaintThread() {
       frame_gen_interval_ms_ += (since_last_ms - frame_gen_interval_ms_) * 0.1;
     }
     const bool steady = since_last_ms < 100.0 && since_last_ms < frame_gen_interval_ms_ * 2.5;
-    const int32_t mult = std::clamp(FrameGenMultiplier(), 2, 4);
     const uint32_t intermediates = uint32_t(mult - 1);
     const double margin_ms = REXCVAR_GET(present_frame_gen_margen_ms);
     if (steady && paint(true, 0, intermediates)) {

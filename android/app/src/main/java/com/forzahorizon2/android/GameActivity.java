@@ -72,6 +72,7 @@ public final class GameActivity extends SDLActivity
     // Images presented to the screen since the start (present_frame_gen: twice the game's frames).
     private static native long nativePresentedFrames();
     private static native float nativeFrameMs();
+    private static native void nativeSetFrameGen(boolean enabled, int multiplier);
     // Relative HDR (android_hdr.cpp): the display's current HDR/SDR ratio, for the presenter's highlights.
     private static native void nativeSetHdrHeadroom(float ratio);
     /** The screen's width / height when the picture is stretched to it, 0 when it is not (app/src/fh2_tela.cpp). */
@@ -96,8 +97,8 @@ public final class GameActivity extends SDLActivity
     private String activeOverlayMode = GameOptions.OVERLAY_OFF;
     private boolean initialFrameGenEnabled;
     private int initialFrameGenMultiplier;
-    private boolean pendingFrameGenEnabled;
-    private int pendingFrameGenMultiplier;
+    private volatile boolean pendingFrameGenEnabled;
+    private volatile int pendingFrameGenMultiplier;
     private boolean benchUsage;
     private SecondScreenPresentation secondScreen;
     private DisplayManager displayManager;
@@ -623,7 +624,12 @@ public final class GameActivity extends SDLActivity
         @Override
         public void setFrameGenEnabled(boolean enabled) {
             pendingFrameGenEnabled = enabled;
+            if (!enabled) {
+                lastScreenRate = -1f;
+            }
             GameOptions.flagCommit(GameActivity.this, GameOptions.FRAME_GEN, enabled);
+            applyFrameGenLive();
+            useWholeScreen();
             if (secondScreen != null) secondScreen.refreshLayout();
         }
 
@@ -637,13 +643,14 @@ public final class GameActivity extends SDLActivity
             int clamped = Math.max(2, Math.min(4, multiplier));
             pendingFrameGenMultiplier = clamped;
             GameOptions.setCommit(GameActivity.this, GameOptions.FRAME_GEN_MULTIPLIER, String.valueOf(clamped));
+            applyFrameGenLive();
+            useWholeScreen();
             if (secondScreen != null) secondScreen.refreshLayout();
         }
 
         @Override
         public boolean isRestartPending() {
-            return pendingFrameGenEnabled != initialFrameGenEnabled
-                    || pendingFrameGenMultiplier != initialFrameGenMultiplier;
+            return false;
         }
 
         @Override
@@ -661,6 +668,14 @@ public final class GameActivity extends SDLActivity
             quitOrRestartGame(false);
         }
     };
+
+    private void applyFrameGenLive() {
+        try {
+            nativeSetFrameGen(pendingFrameGenEnabled, pendingFrameGenMultiplier);
+        } catch (UnsatisfiedLinkError e) {
+            // Library not loaded yet.
+        }
+    }
 
     private boolean isSecondScreenActive() {
         return secondScreen != null && secondScreen.isShowing();
@@ -838,7 +853,6 @@ public final class GameActivity extends SDLActivity
     private void startUsageMonitor() {
         UsageMonitor monitor = new UsageMonitor(this);
         String usageLog = sessionLogBase() + "_uso.log";
-        boolean frameGen = initialFrameGenEnabled;
         Thread reader = new Thread(() -> {
             int tick = 0;
             ScreenRate screenRate = new ScreenRate();
@@ -864,7 +878,7 @@ public final class GameActivity extends SDLActivity
                     }
                 });
                 if (++tick % 5 == 0) {
-                    float screen = frameGen ? screenRate.sample() : -1;
+                    float screen = pendingFrameGenEnabled ? screenRate.sample() : -1;
                     String line = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.ROOT)
                             .format(new java.util.Date()) +
                             String.format(java.util.Locale.ROOT, "  %.1f fps  ", fps) +
@@ -931,7 +945,6 @@ public final class GameActivity extends SDLActivity
 
     // High-frequency FPS + frametime sampler feeding both the top-screen overlay/graph and SecondScreenPresentation.
     private void startFpsSampler() {
-        boolean frameGen = initialFrameGenEnabled;
         ScreenRate screenRate = new ScreenRate();
         clock.post(new Runnable() {
             private String last = "";
@@ -940,6 +953,7 @@ public final class GameActivity extends SDLActivity
             @Override
             public void run() {
                 if (isFinishing() || isDestroyed() || exitingGame) return;
+                boolean isOff = GameOptions.OVERLAY_OFF.equals(activeOverlayMode);
                 float fps;
                 float ms;
                 try {
@@ -959,10 +973,9 @@ public final class GameActivity extends SDLActivity
                 }
                 // Update text labels every ~500 ms (or immediately if second screen active for smooth graph).
                 if (++labelTick % 2 == 1) {
-                    float screen = frameGen ? screenRate.sample() : -1;
+                    float screen = pendingFrameGenEnabled ? screenRate.sample() : -1;
                     lastScreenRate = screen;
-                    if (!isSecondScreenActive() && fpsLabel != null
-                            && !GameOptions.OVERLAY_OFF.equals(activeOverlayMode)) {
+                    if (!isSecondScreenActive() && fpsLabel != null && !isOff) {
                         String text = fps < 0 ? "-- fps"
                                 : screen >= 0 ? String.format(java.util.Locale.ROOT, "%.0f fps \u2192 %.0f  %.1f ms", fps, screen, ms)
                                 : String.format(java.util.Locale.ROOT, "%.0f fps  %.1f ms", fps, ms);
@@ -972,7 +985,7 @@ public final class GameActivity extends SDLActivity
                         }
                     }
                 }
-                if (secondScreen != null && secondScreen.isShowing()) {
+                if (!isOff && secondScreen != null && secondScreen.isShowing()) {
                     secondScreen.updateFps(fps, ms, lastScreenRate);
                 }
                 clock.postDelayed(this, 250);

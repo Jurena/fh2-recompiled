@@ -67,6 +67,19 @@ final class UsageMonitor {
     private long gpuCurSum, gpuCapMin = Long.MAX_VALUE;
     private long[] cpuCurSum, cpuCapMin;
     private int clockSamples;
+    private android.content.Intent cachedBatteryIntent;
+    private long cachedBatteryTimeNs;
+    private static final long BATTERY_CACHE_TTL_NS = 1_000_000_000L;
+
+    private android.content.Intent batteryIntent() {
+        long now = System.nanoTime();
+        if (cachedBatteryIntent == null || now - cachedBatteryTimeNs >= BATTERY_CACHE_TTL_NS) {
+            cachedBatteryIntent = context.registerReceiver(null,
+                    new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            cachedBatteryTimeNs = now;
+        }
+        return cachedBatteryIntent;
+    }
 
     UsageMonitor(Context context) {
         this.context = context.getApplicationContext();
@@ -135,8 +148,7 @@ final class UsageMonitor {
         gpuCurSum = 0;
         gpuCapMin = Long.MAX_VALUE;
         clockSamples = 0;
-        android.content.Intent battery = context.registerReceiver(null,
-                new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+        android.content.Intent battery = batteryIntent();
         if (battery != null) {
             int tenths = battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
             boolean plugged = battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
@@ -170,8 +182,7 @@ final class UsageMonitor {
      * the phone does not report its current. Call once a second, after sample().
      */
     String power(float fps) {
-        android.content.Intent battery = context.registerReceiver(null,
-                new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+        android.content.Intent battery = batteryIntent();
         boolean plugged = battery != null && battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
         if (plugged) {
             powerCount = 0;

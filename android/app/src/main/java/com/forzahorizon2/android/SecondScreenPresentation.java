@@ -240,6 +240,8 @@ final class SecondScreenPresentation extends Presentation {
 
     void updateFps(float fps, float ms, float screenRate) {
         if (fpsBig == null) return;
+        String mode = actions.getOverlayMode();
+        if (GameOptions.OVERLAY_OFF.equals(mode)) return;
         if (fps < 0) {
             fpsBig.setText("-- FPS");
             frametimeText.setText("  -- ms");
@@ -251,7 +253,8 @@ final class SecondScreenPresentation extends Presentation {
             fpsBig.setText(String.format(java.util.Locale.ROOT, "%.0f FPS", fps));
         }
         frametimeText.setText(String.format(java.util.Locale.ROOT, "  %.1f ms", ms));
-        if (graphView != null) {
+        boolean showGraph = GameOptions.OVERLAY_GRAPH.equals(mode) || GameOptions.OVERLAY_PERF.equals(mode);
+        if (graphView != null && showGraph && ms > 0f) {
             graphView.addSample(ms);
         }
     }
