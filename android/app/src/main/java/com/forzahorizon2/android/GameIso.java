@@ -39,10 +39,11 @@ final class GameIso {
         return iso.isFile() ? iso : null;
     }
 
-    /** What the game mounts: the chosen image, or the extracted folder. */
+    /** What the game mounts: extracted folder (preferred when set) or chosen ISO, else legacy folder. */
     static File gameDataRoot(Context context) {
         File iso = chosen(context);
-        return iso != null ? iso : MainActivity.gameRoot();
+        if (iso != null) return iso;
+        return MainActivity.resolvedGameRoot(context);
     }
 
     /** Null if the file is an Xbox 360 disc image, otherwise why not (for the player). */
@@ -130,6 +131,40 @@ final class GameIso {
     }
 
     /**
+     * Resolves an ACTION_OPEN_DOCUMENT_TREE URI (internal storage or SD card) to its real
+     * /storage/&lt;volume&gt;/... path so the game can be read in place without copying.
+     */
+    static File treePathOf(Uri treeUri) {
+        if (treeUri == null) return null;
+        if ("file".equals(treeUri.getScheme())) return new File(treeUri.getPath());
+        String id;
+        try {
+            id = DocumentsContract.getTreeDocumentId(treeUri);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        return externalStoragePath(treeUri.getAuthority(), id);
+    }
+
+    private static File externalStoragePath(String authority, String id) {
+        if ("com.android.externalstorage.documents".equals(authority)) {
+            int colon = id.indexOf(':');
+            if (colon < 0) return null;
+            String volume = id.substring(0, colon), relative = id.substring(colon + 1);
+            File base;
+            if ("primary".equalsIgnoreCase(volume)) base = Environment.getExternalStorageDirectory();
+            else if ("home".equalsIgnoreCase(volume)) {
+                base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
+            } else base = new File("/storage/" + volume);
+            return relative.isEmpty() ? base : new File(base, relative);
+        }
+        if ("com.android.providers.downloads.documents".equals(authority) && id.startsWith("raw:")) {
+            return new File(id.substring(4));
+        }
+        return null;
+    }
+
+    /**
      * The path the document id spells: internal storage and SD cards ("primary:jogos/fh2.iso", "1234-ABCD:fh2.iso"),
      * the picker's Documents shortcut ("home:fh2.iso") and the Downloads list when it gives the path ("raw:/...").
      */
@@ -141,22 +176,7 @@ final class GameIso {
         } catch (IllegalArgumentException e) {
             return null;
         }
-        String authority = uri.getAuthority();
-        if ("com.android.externalstorage.documents".equals(authority)) {
-            int colon = id.indexOf(':');
-            if (colon < 0) return null;
-            String volume = id.substring(0, colon), relative = id.substring(colon + 1);
-            File base;
-            if ("primary".equalsIgnoreCase(volume)) base = Environment.getExternalStorageDirectory();
-            else if ("home".equalsIgnoreCase(volume)) {
-                base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
-            } else base = new File("/storage/" + volume);
-            return new File(base, relative);
-        }
-        if ("com.android.providers.downloads.documents".equals(authority) && id.startsWith("raw:")) {
-            return new File(id.substring(4));
-        }
-        return null;
+        return externalStoragePath(uri.getAuthority(), id);
     }
 
     /**

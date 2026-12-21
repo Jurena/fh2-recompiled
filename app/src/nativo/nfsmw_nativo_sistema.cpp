@@ -182,12 +182,23 @@ REXCVAR_DEFINE_BOOL(nfsmw_nativo_informes_diferidos, true, "NFSMW",
  */
 #include "nfsmw_microcodigo_versiones.h"
 
+#if defined(FH2_RECOMP)
+// sub_825A2FB8 (D3D constructor / fetch patcher version notifier) does not run in FH2,
+// so this shortcut stays stuck in "mirando" forever. Default off on FH2 to skip dead bookkeeping.
+REXCVAR_DEFINE_BOOL(nfsmw_nativo_im_load_sin_memcmp, false, "NFSMW",
+                    "Renderizador nativo (25/09, build 184): un IM_LOAD cuyo microcodigo no ha escrito nadie desde la "
+                    "ultima comprobacion (lo avisan los constructores y el parcheador de los fetch del D3D) se toma de "
+                    "la cache sin compararlo entero con memcmp. Empieza comprobando cada carga contra el memcmp y se "
+                    "apaga solo al primer desacuerdo. false = memcmp en cada IM_LOAD, como antes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#else
 REXCVAR_DEFINE_BOOL(nfsmw_nativo_im_load_sin_memcmp, true, "NFSMW",
                     "Renderizador nativo (25/09, build 184): un IM_LOAD cuyo microcodigo no ha escrito nadie desde la "
                     "ultima comprobacion (lo avisan los constructores y el parcheador de los fetch del D3D) se toma de "
                     "la cache sin compararlo entero con memcmp. Empieza comprobando cada carga contra el memcmp y se "
                     "apaga solo al primer desacuerdo. false = memcmp en cada IM_LOAD, como antes")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#endif
 
 /*
  * IM_LOAD_IMMEDIATE with an exact cache. sub_825A37D8 (D3D) copies the VS into the ring itself with the

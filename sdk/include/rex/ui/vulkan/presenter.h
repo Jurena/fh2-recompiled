@@ -425,10 +425,12 @@ class VulkanPresenter final : public Presenter {
       VkFormat swapchain_format = VK_FORMAT_UNDEFINED;
     };
 
-    // The mailbox images, then present_frame_gen's frame in the middle in a slot of its own, so it never
-    // pushes a mailbox image out of the references (that would rewrite a descriptor every frame).
+    // The mailbox images, then present_frame_gen's intermediate frames (up to 4x -> 3 intermediates)
+    // in slots of their own, so they never push a mailbox image out of the references.
+    static constexpr uint32_t kFrameGenMaxIntermediates = 3;
     static constexpr uint32_t kGuestOutputPaintRefFrameGen = kGuestOutputMailboxSize;
-    static constexpr uint32_t kGuestOutputPaintRefCount = kGuestOutputMailboxSize + 1;
+    static constexpr uint32_t kGuestOutputPaintRefCount =
+        kGuestOutputMailboxSize + kFrameGenMaxIntermediates;
 
     enum GuestOutputDescriptorSet : uint32_t {
       kGuestOutputDescriptorSetGuestOutput0Sampled,
@@ -702,8 +704,11 @@ class VulkanPresenter final : public Presenter {
     FrameGenTarget vectors[kFrameGenLevels];
     // The finest vectors after the 3x3 vector median, which the interpolation reads.
     FrameGenTarget smoothed;
-    std::shared_ptr<GuestOutputImage> output;
-    VkFramebuffer output_framebuffer = VK_NULL_HANDLE;
+    static constexpr uint32_t kMaxIntermediates = PaintContext::kFrameGenMaxIntermediates;
+    std::shared_ptr<GuestOutputImage> outputs[kMaxIntermediates];
+    VkFramebuffer output_framebuffers[kMaxIntermediates] = {};
+    uint32_t active_output_index = 0;
+    uint32_t multiplier = 2;
     // [pyramid][level]: the level above as the source (level 0 reads the guest output from set 0).
     VkDescriptorSet luma_sets[2][kFrameGenLevels] = {};
     // [current pyramid][level]: both pyramids' level and the vectors of the level above.
@@ -772,6 +777,16 @@ class VulkanPresenter final : public Presenter {
     uint64_t dump_submission = 0;
     uint32_t dumps = 0;
     std::chrono::steady_clock::time_point last_dump{};
+
+    // ZeroFG 1.3 (ReallyZero) engine state, opaque so presenter.h stays free of zerofg.h.
+    void* zerofg_interpolator = nullptr;
+    bool zerofg_active = false;
+    bool zerofg_tried = false;
+    uint32_t zerofg_width = 0;
+    uint32_t zerofg_height = 0;
+    uint32_t zerofg_backend_compat = 0;
+    uint32_t zerofg_frame_context_count = 0;
+    uint64_t zerofg_ctx_counter = 0;
   };
 
   bool FrameGenInitialize();
@@ -783,11 +798,13 @@ class VulkanPresenter final : public Presenter {
   // The luma pyramid of the guest output in `guest_output_set` into pyramid `pyramid`.
   void FrameGenRecordLuma(VkCommandBuffer command_buffer, VkDescriptorSet guest_output_set,
                           uint32_t pyramid);
-  // The frame between the history and the guest output `sequence`, into frame_gen_.output. False
+  // The frame between the history and the guest output `sequence`, into frame_gen_.outputs[phase_index]. False
   // (and nothing recorded) if there is no previous frame to start from.
   bool FrameGenRecordIntermediate(VkCommandBuffer command_buffer, VkDescriptorSet guest_output_set,
-                                  VkImage guest_output_image, const FrameGenMotion& motion,
-                                  uint64_t sequence);
+                                  VkImage guest_output_image, VkImageView guest_output_view,
+                                  const FrameGenMotion& motion, uint64_t sequence,
+                                  uint64_t paint_submission_index, uint32_t phase_index,
+                                  uint32_t phase_count);
   // present_frame_gen_volcar_cada_s: records the copies of the three frames when one is due, and writes
   // out the previous one once its paint has completed.
   void FrameGenDump(VkCommandBuffer command_buffer, VkImage guest_output_image,
@@ -796,6 +813,7 @@ class VulkanPresenter final : public Presenter {
   void FrameGenRecordHistory(VkCommandBuffer command_buffer, VkDescriptorSet guest_output_set,
                              uint64_t sequence);
   bool IsFrameGenAvailable() const override;
+  int32_t FrameGenMultiplier() const override;
   // The set 2 for this frame's game velocity (the empty one without it).
   VkDescriptorSet FrameGenMotionSet(const FrameGenMotion& motion);
   // For CaptureGuestOutput: the frame in the middle when present_frame_gen_capturar_intermedio asks for it

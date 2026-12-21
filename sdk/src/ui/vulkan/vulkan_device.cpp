@@ -330,6 +330,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
   VkPhysicalDeviceFloatControlsProperties properties_1_2_KHR_shader_float_controls = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
+  VkPhysicalDeviceSubgroupProperties properties_subgroup = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+  VkPhysicalDeviceSubgroupSizeControlProperties properties_subgroup_size_control = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
   VulkanFeatures<VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT>
       features_EXT_fragment_shader_interlock;
@@ -366,6 +370,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)) {
       features_1_3.Link(supported_features_2, device_create_info);
+      properties_subgroup.pNext = properties_2.pNext;
+      properties_2.pNext = &properties_subgroup;
+      properties_subgroup_size_control.pNext = properties_2.pNext;
+      properties_2.pNext = &properties_subgroup_size_control;
     } else {
       if (ext_1_3_KHR_dynamic_rendering) {
         features_1_3_KHR_dynamic_rendering.Link(supported_features_2, device_create_info);
@@ -727,6 +735,15 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       XE_UI_VULKAN_FEATURE_2(features_1_3, shaderDemoteToHelperInvocation);
       XE_UI_VULKAN_FEATURE_2(features_1_3, dynamicRendering);
     }
+    // ZeroFG 1.3 frame generation (Vulkan 1.3 synchronization2 + extended storage formats + fp16).
+    XE_UI_VULKAN_FEATURE_2(features_1_3, synchronization2);
+    XE_UI_VULKAN_FEATURE(shaderStorageImageExtendedFormats);
+    XE_UI_VULKAN_FEATURE_2(features_1_2, shaderFloat16);
+    device->properties_.subgroupSize = properties_subgroup.subgroupSize;
+    device->properties_.subgroupSupportedStages = properties_subgroup.supportedStages;
+    device->properties_.subgroupSupportedOperations = properties_subgroup.supportedOperations;
+    device->properties_.subgroupMinSize = properties_subgroup_size_control.minSubgroupSize;
+    device->properties_.subgroupMaxSize = properties_subgroup_size_control.maxSubgroupSize;
   } else {
     if (ext_1_3_KHR_dynamic_rendering) {
       if (with_gpu_emulation) {

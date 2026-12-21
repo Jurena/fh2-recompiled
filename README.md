@@ -1,24 +1,24 @@
 <div align="center">
 
-# FH2 Recompiled
+# FH2 Recompiled — AYN Thor Edition
 
-**An unofficial static recompilation of Forza Horizon 2 (Xbox 360) for Android and Linux**
+**An AYN Thor–focused fork of [FH2 Recompiled](https://github.com/Gabrick75/fh2-recompiled) by [Gabrick75](https://github.com/Gabrick75) — an unofficial static recompilation of Forza Horizon 2 (Xbox 360) for Android and Linux**
 
-[Português](README.pt-BR.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [License: GPL-3.0](LICENSE)
+[Upstream (Gabrick75/fh2-recompiled)](https://github.com/Gabrick75/fh2-recompiled) · [Upstream Português](README.pt-BR.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [License: GPL-3.0](LICENSE)
 
-[![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/tpwfAyYy3Q)
+[![Upstream Discord](https://img.shields.io/badge/Upstream%20Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/tpwfAyYy3Q)
 
 </div>
 
 > [!IMPORTANT]
-> This is a non-commercial fan project for interoperability and preservation research. It is **not** affiliated
-> with, endorsed by or sponsored by Microsoft, Xbox Game Studios, Playground Games, Turn 10 Studios or any other
-> rights holder. **This repository contains no game files and no game code. The APKs in Releases contain no game
-> data and do nothing without files extracted from your own legally obtained copy of the game.** See
-> [Legal](#legal).
+> **Massive credit where it is due!** This fork would **not exist** without the incredible engineering and hard work of **[Gabrick75](https://github.com/Gabrick75)** (creator and maintainer of **[FH2 Recompiled](https://github.com/Gabrick75/fh2-recompiled)**) and every single developer and open-source project they built upon — **Tom Clay** ([ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)), **Ben Vanik and the [Xenia](https://xenia.jp) contributors**, **madelrandel-blip** ([NFSMW Recompiled](https://github.com/madelrandel-blip/NFSMW-Recompiled)), **StevensND** ([nfsmw-nx](https://github.com/StevensND/nfsmw-nx)), **codepdbh** ([nfsmw-android](https://github.com/codepdbh/nfsmw-android) and [NFS-CARBON-360-ANDROID-RECOMP](https://github.com/codepdbh/NFS-CARBON-360-ANDROID-RECOMP)), **hedge-dev** ([XenosRecomp](https://github.com/hedge-dev/XenosRecomp)), **victorgbd** ([NFSMW-Recompiled-Mobile](https://github.com/victorgbd/NFSMW-Recompiled-Mobile)), **arcanite24 and the [Pinyon Shift](https://github.com/arcanite24/pinyon-shift) / [ShiftGlue SDK](https://github.com/arcanite24/shiftglue-sdk) contributors**, **Billy Laws** ([libadrenotools](https://github.com/bylaws/libadrenotools)), and **hy300leosquizz and the [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) contributors**. See the full [Credits](#credits) section and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+> [!NOTE]
+> This repository is a **non-commercial fan fork** for interoperability and preservation research. It is **not** affiliated with, endorsed by, or sponsored by Microsoft, Xbox Game Studios, Playground Games, Turn 10 Studios, AYN, or any other rights holder. **This repository contains no game files, no game code, and no prebuilt shader libraries (`fh2_shaders.nfsp`). The APKs in Releases contain no game data and do nothing without files extracted from your own legally obtained copy of the game.** See [Legal](#legal).
 
 ## Table of contents
 
+- [What this AYN Thor fork adds](#what-this-ayn-thor-fork-adds)
 - [Overview](#overview)
 - [How it works](#how-it-works)
 - [Project status](#project-status)
@@ -30,6 +30,24 @@
 - [Credits](#credits)
 - [Legal](#legal)
 - [License](#license)
+
+## What this AYN Thor fork adds
+
+This fork is built on top of **[Gabrick75/fh2-recompiled](https://github.com/Gabrick75/fh2-recompiled) `v0.4.5.1`** (`ff06249`) with quality-of-life, dual-screen, frame-generation, and Adreno 7xx / AYN Thor Pro improvements:
+
+- **Dedicated AYN Thor secondary OLED companion screen (`SecondScreenPresentation`)**: Pure `#000000` AMOLED dashboard on the bottom 1080×1240 display with live FPS/telemetry, a 120-frame frametime sparkline (`FrametimeGraphView`), and a D-pad/touch-friendly quick menu (`InGameMenuOverlay`), keeping the top 1920×1080 gameplay screen completely unobstructed.
+- **Unified in-game Quick Menu & overlay modes**: Toggle between `Off`, `FPS`, `Graph` (120-frame sparkline with 30/60 FPS reference lines), and full `Perf` overlays from either the second screen or the top-screen Back overlay.
+- **ZeroFG 1.3 (ReallyZero) multi-frame generation**: Integrated as the default Vulkan 1.3 frame generation backend (`2x` / `3x` / `4x` multiplier selectable in the launcher), with automatic clean fallback to FH2's legacy frame generation engine if unavailable or set to `legacy`.
+- **Isolated `:game` process**: Runs `GameActivity` in its own `:game` process so exiting cleanly releases 100% of RAM, Vulkan state, and guest threads while passing quick-menu changes back to the launcher.
+- **Side-by-side install & safe one-way migration**: Uses its own package ID (`com.forzahorizon2.android.thor`) and app label (`FH2 Recompiled (Thor Edition)`) so it can live alongside upstream `com.forzahorizon2.android`. Includes a non-destructive importer (`LegacyImporter`) to copy saves/settings from the upstream app without deleting source files.
+- **Flexible in-place storage & ROM discovery**: Pick an extracted folder, console folder, or SD-card ROMs root (`GameFolderDiscovery`) with zero copying, explicit `fh2_shaders.nfsp` path override, custom save/cache/log locations (`AppPaths`), and safe background storage migration (`AppStorageMover`).
+- **Performance & Adreno 7xx / Turnip improvements**:
+  - ADPF slip boost in `android_rendimiento.cpp` so clocks don't drop during GPU-bound races, plus quieter OS thread-affinity reset logging.
+  - Refresh-rate hints on Android 11+ / Game State hints on Android 13+ so 30/60 Hz cadence stays steady on 120 Hz panels.
+  - Automatic Adreno 7xx / Turnip recommendation notes and dynamic pipeline state toggle (`vkCmdSet*`, auto-enabled on Adreno 7xx / Turnip to reduce unique pipelines and draw CPU overhead).
+  - Automatic Vulkan pipeline/shader cache clearing when switching GPU drivers.
+  - ReXGlue SDK v0.15.0 graphics fast-path backports (PR #757 `shared_memory` valid-page fast path, PR #762 `TextureCache` targeted recheck + stack arrays, PR #763 bulk `WriteRegistersFromMem` while keeping `RB_SURFACE_INFO` per-register for FH2's MSAA cap).
+  - Native renderer fixes: skip dead `IM_LOAD` version tracking in FH2, per-texture exclusion on C3 hash sampling miss instead of disabling sampling globally, and per-draw bounds check on C6 zero-base vertex optimization (including cached buffers).
 
 ## Overview
 
@@ -211,22 +229,30 @@ Bug reports and pull requests are welcome. Please:
 
 ## Credits
 
-This project exists thanks to the work of:
+This AYN Thor Edition fork is a small layer built on the shoulders of giants. It would **never** have been possible without the extraordinary work of the original **FH2 Recompiled** developer and every single developer and open-source project they credited:
 
-- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** by Tom Clay: the recompiler and runtime everything
-  here is built on.
-- **[Xenia](https://xenia.jp)** by Ben Vanik and the Xenia contributors: the Xbox 360 research the SDK's kernel
-  and GPU emulation derive from.
-- **[NFSMW Recompiled](https://github.com/madelrandel-blip/NFSMW-Recompiled)** by madelrandel-blip: the
-  recompilation project this one started from.
-- **[nfsmw-nx](https://github.com/StevensND/nfsmw-nx)** by StevensND and
-  **[nfsmw-android](https://github.com/codepdbh/nfsmw-android)** by codepdbh: the ports whose SDK changes and
-  Android shell this project was adapted from.
-- **[NFSMW-Recompiled-Mobile](https://github.com/victorgbd/NFSMW-Recompiled-Mobile)** by victorgbd: performance
-  changes for phones ported to this project.
-- The authors of the libraries listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+### Upstream FH2 Recompiled
 
-FH2 Recompiled is maintained by [Gabrick75](https://github.com/Gabrick75).
+- **[FH2 Recompiled](https://github.com/Gabrick75/fh2-recompiled)** by **[Gabrick75](https://github.com/Gabrick75)**: The heart of this entire project — the Forza Horizon 2 Xbox 360 static recompilation, Android launcher, ISO loader, native renderer port, performance work, fixes, documentation, and ongoing maintenance. Please visit and support the upstream repository!
+
+### Projects & developers credited by FH2 Recompiled
+
+- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** by **Tom Clay**: The Xbox 360 PowerPC-to-C++ recompiler, kernel, runtime, and Vulkan backend that everything here is built on (base v0.10.0, with graphics fast-path backports from v0.15.0).
+- **[Xenia](https://xenia.jp)** by **Ben Vanik and the Xenia contributors**: The foundational Xbox 360 research that the SDK's kernel and GPU emulation derive from.
+- **[NFSMW Recompiled](https://github.com/madelrandel-blip/NFSMW-Recompiled)** by **madelrandel-blip**: The recompilation project layout and tooling that FH2 Recompiled started from.
+- **[nfsmw-nx](https://github.com/StevensND/nfsmw-nx)** by **StevensND**: SDK/tool changes, the native Vulkan renderer (inherited through nfsmw-android), and shader translator changes (`tools/xenos/recomp`).
+- **[nfsmw-android](https://github.com/codepdbh/nfsmw-android)** and **[NFS-CARBON-360-ANDROID-RECOMP](https://github.com/codepdbh/NFS-CARBON-360-ANDROID-RECOMP)** by **codepdbh**: The Android application shell (launcher, SDL3 activity, touch controls, diagnostics), native renderer integration (`app/src/nativo`), and multi-game native renderer structure followed by `FH2_RECOMP`.
+- **[XenosRecomp](https://github.com/hedge-dev/XenosRecomp)** by **hedge-dev and contributors**: The Xenos shader translator in `tools/xenos/recomp`.
+- **[NFSMW-Recompiled-Mobile](https://github.com/victorgbd/NFSMW-Recompiled-Mobile)** by **victorgbd**: Mobile performance optimizations ported to FH2 Recompiled (MSAA cap, futex command-ring wait, FPS counter, launcher layout).
+- **[ShiftGlue SDK](https://github.com/arcanite24/shiftglue-sdk)** / **[Pinyon Shift](https://github.com/arcanite24/pinyon-shift)** by **arcanite24 and the Pinyon Shift contributors**: The presenter HDR output implementation.
+- **[libadrenotools](https://github.com/bylaws/libadrenotools)** by **Billy Laws** (with `linkernsbypass`): Custom Vulkan driver loading on Android.
+
+### Additional credits for this AYN Thor fork
+
+- **[ZeroFG](https://github.com/ZeroFGLabs/ZeroFG)** (v1.3.0, commit `02d0374`) by **hy300leosquizz and the ZeroFG contributors**: The ReallyZero Vulkan 1.3 multi-frame generation engine (`Apache-2.0`, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- **[ReXGlue SDK v0.15.0](https://github.com/rexglue/rexglue-sdk)** contributors: Reference implementations for the backported `shared_memory`, `TextureCache`, and `WriteRegistersFromMem` fast paths.
+- **Mesa Turnip driver community builders** (including **Mr. Purple** and **StevenMXZ**): Their Adreno 7xx Turnip builds referenced in the launcher's driver recommendations.
+- The authors of all libraries listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Legal
 

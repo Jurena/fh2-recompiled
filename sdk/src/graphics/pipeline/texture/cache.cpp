@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <utility>
 
 #include <rex/assert.h>
@@ -476,38 +477,47 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   }
 
   if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
-    // A texture has become outdated - make sure whether textures are outdated
-    // is rechecked in this draw and in subsequent ones to reload the new data
-    // if needed.
-    ResetTextureBindings();
+    // PR #762: mark all bindings for recheck on next use instead of wiping in-sync bindings.
+    texture_bindings_outdated_check_ = UINT32_MAX;
   }
+  uint32_t outdated_check = used_texture_mask & texture_bindings_outdated_check_;
+  texture_bindings_outdated_check_ &= ~used_texture_mask;
 
-  // Update the texture keys and the textures.
+  // Update the texture keys and the textures (stack arrays eliminate per-draw heap allocations).
   uint32_t bindings_changed = 0;
-  std::vector<PendingTextureLoad> pending_texture_loads;
-  std::vector<PendingSharedMemoryRange> pending_shared_memory_ranges;
+  PendingTextureLoad pending_texture_loads[2 * xenos::kTextureFetchConstantCount];
+  size_t pending_texture_load_count = 0;
+  PendingSharedMemoryRange pending_shared_memory_ranges[4 * xenos::kTextureFetchConstantCount];
+  size_t pending_shared_memory_range_count = 0;
   auto queue_pending_texture_load = [&](Texture* texture) {
     if (texture == nullptr) {
       return;
     }
-    for (const PendingTextureLoad& pending_load : pending_texture_loads) {
-      if (pending_load.texture == texture) {
+    for (size_t i = 0; i < pending_texture_load_count; ++i) {
+      if (pending_texture_loads[i].texture == texture) {
         return;
       }
     }
-    PendingTextureLoad pending_load;
-    PendingSharedMemoryRange pending_ranges[2];
+    assert_true(pending_texture_load_count < std::size(pending_texture_loads));
+    assert_true(pending_shared_memory_range_count + 2 <= std::size(pending_shared_memory_ranges));
     size_t pending_range_count = 0;
-    if (!PrepareTextureLoad(*texture, pending_load, pending_ranges, pending_range_count)) {
+    if (!PrepareTextureLoad(*texture, pending_texture_loads[pending_texture_load_count],
+                            pending_shared_memory_ranges + pending_shared_memory_range_count,
+                            pending_range_count)) {
       return;
     }
-    pending_texture_loads.push_back(pending_load);
-    for (size_t i = 0; i < pending_range_count; ++i) {
-      pending_shared_memory_ranges.push_back(pending_ranges[i]);
-    }
+    ++pending_texture_load_count;
+    pending_shared_memory_range_count += pending_range_count;
   };
-  uint32_t textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
   uint32_t index = 0;
+  uint32_t in_sync_check = outdated_check & texture_bindings_in_sync_;
+  while (rex::bit_scan_forward(in_sync_check, &index)) {
+    in_sync_check &= ~(UINT32_C(1) << index);
+    if (IsTextureBindingOutdated(texture_bindings_[index])) {
+      texture_bindings_in_sync_ &= ~(UINT32_C(1) << index);
+    }
+  }
+  uint32_t textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
   while (rex::bit_scan_forward(textures_remaining, &index)) {
     uint32_t index_bit = UINT32_C(1) << index;
     textures_remaining &= ~index_bit;
@@ -515,6 +525,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(index);
     TextureKey old_key = binding.key;
     uint8_t old_swizzled_signs = binding.swizzled_signs;
+    Texture* old_texture = binding.texture;
+    Texture* old_texture_signed = binding.texture_signed;
+    bool outdated = (outdated_check & index_bit) && IsTextureBindingOutdated(binding);
     BindingInfoFromFetchConstant(fetch, binding.key, &binding.swizzled_signs);
     texture_bindings_in_sync_ |= index_bit;
     if (!binding.key.is_valid) {
@@ -531,6 +544,7 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     // (if the format is emulated with different host bit representations for
     // signed and unsigned - otherwise only the unsigned one is loaded).
     bool key_changed = binding.key != old_key;
+    bool find_textures = key_changed || outdated;
     bool any_sign_was_not_signed = texture_util::IsAnySignNotSigned(old_swizzled_signs);
     bool any_sign_was_signed = texture_util::IsAnySignSigned(old_swizzled_signs);
     bool any_sign_is_not_signed = texture_util::IsAnySignNotSigned(binding.swizzled_signs);
@@ -542,14 +556,8 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     }
     bool load_unsigned_data = false, load_signed_data = false;
     if (IsSignedVersionSeparateForFormat(binding.key)) {
-      // Can reuse previously loaded unsigned/signed versions if the key is the
-      // same and the texture was previously bound as unsigned/signed
-      // respectively (checking the previous values of signedness rather than
-      // binding.texture != nullptr and binding.texture_signed != nullptr also
-      // prevents repeated attempts to load the texture if it has failed to
-      // load).
       if (any_sign_is_not_signed) {
-        if (key_changed || !any_sign_was_not_signed) {
+        if (find_textures || !any_sign_was_not_signed) {
           binding.texture = FindOrCreateTexture(binding.key);
           load_unsigned_data = true;
         }
@@ -557,7 +565,7 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
         binding.texture = nullptr;
       }
       if (any_sign_is_signed) {
-        if (key_changed || !any_sign_was_signed) {
+        if (find_textures || !any_sign_was_signed) {
           TextureKey signed_key = binding.key;
           signed_key.signed_separate = 1;
           binding.texture_signed = FindOrCreateTexture(signed_key);
@@ -569,11 +577,14 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     } else {
       // Same resource for both unsigned and signed, but descriptor formats may
       // be different.
-      if (key_changed) {
+      if (find_textures) {
         binding.texture = FindOrCreateTexture(binding.key);
         load_unsigned_data = true;
       }
       binding.texture_signed = nullptr;
+    }
+    if (binding.texture != old_texture || binding.texture_signed != old_texture_signed) {
+      bindings_changed |= index_bit;
     }
     if (load_unsigned_data) {
       queue_pending_texture_load(binding.texture);
@@ -584,29 +595,30 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
   }
 
   COUNT_profile_set("gpu/texture_cache/request_textures_pending_load_count",
-                    uint32_t(pending_texture_loads.size()));
+                    uint32_t(pending_texture_load_count));
   COUNT_profile_set("gpu/texture_cache/request_textures_pending_range_count",
-                    uint32_t(pending_shared_memory_ranges.size()));
+                    uint32_t(pending_shared_memory_range_count));
 
   bool batched_shared_memory_request_succeeded = true;
-  std::vector<std::pair<uint32_t, uint32_t>> pending_shared_memory_range_pairs;
-  if (!pending_shared_memory_ranges.empty()) {
-    pending_shared_memory_range_pairs.reserve(pending_shared_memory_ranges.size());
-    for (const PendingSharedMemoryRange& pending_range : pending_shared_memory_ranges) {
-      pending_shared_memory_range_pairs.emplace_back(pending_range.start, pending_range.length);
+  if (pending_shared_memory_range_count) {
+    std::pair<uint32_t, uint32_t>
+        pending_shared_memory_range_pairs[std::size(pending_shared_memory_ranges)];
+    for (size_t i = 0; i < pending_shared_memory_range_count; ++i) {
+      pending_shared_memory_range_pairs[i] = {pending_shared_memory_ranges[i].start,
+                                              pending_shared_memory_ranges[i].length};
     }
     batched_shared_memory_request_succeeded = shared_memory().RequestRanges(
-        pending_shared_memory_range_pairs.data(), pending_shared_memory_range_pairs.size());
+        pending_shared_memory_range_pairs, pending_shared_memory_range_count);
   }
 
   if (batched_shared_memory_request_succeeded) {
-    for (const PendingTextureLoad& pending_load : pending_texture_loads) {
-      CommitPreparedTextureLoad(pending_load);
+    for (size_t i = 0; i < pending_texture_load_count; ++i) {
+      CommitPreparedTextureLoad(pending_texture_loads[i]);
     }
   } else {
-    for (const PendingTextureLoad& pending_load : pending_texture_loads) {
-      if (pending_load.texture != nullptr) {
-        LoadTextureData(*pending_load.texture);
+    for (size_t i = 0; i < pending_texture_load_count; ++i) {
+      if (pending_texture_loads[i].texture != nullptr) {
+        LoadTextureData(*pending_texture_loads[i].texture);
       }
     }
   }
@@ -1011,6 +1023,23 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
   if (swizzled_signs_out != nullptr) {
     *swizzled_signs_out = texture_util::SwizzleSigns(fetch);
   }
+}
+
+bool TextureCache::IsTextureBindingOutdated(const TextureBinding& binding) const {
+  if (!binding.key.is_valid) {
+    return false;
+  }
+  bool needs_texture = true;
+  bool needs_texture_signed = false;
+  if (IsSignedVersionSeparateForFormat(binding.key)) {
+    needs_texture = texture_util::IsAnySignNotSigned(binding.swizzled_signs);
+    needs_texture_signed = texture_util::IsAnySignSigned(binding.swizzled_signs);
+  }
+  auto is_outdated = [](const Texture* texture) {
+    return texture == nullptr || texture->outdated_mask() != 0;
+  };
+  return (needs_texture && is_outdated(binding.texture)) ||
+         (needs_texture_signed && is_outdated(binding.texture_signed));
 }
 
 void TextureCache::ResetTextureBindings(bool from_destructor) {

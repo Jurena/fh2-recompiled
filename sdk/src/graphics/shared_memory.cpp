@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <utility>
 
@@ -21,6 +22,18 @@
 #include <rex/memory.h>
 
 namespace rex::graphics {
+
+namespace {
+static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr));
+
+inline void StoreValidBits(uint64_t& bits, uint64_t value) {
+  __atomic_store_n(&bits, value, __ATOMIC_RELAXED);
+}
+
+inline uint64_t LoadValidBits(const uint64_t& bits) {
+  return __atomic_load_n(&bits, __ATOMIC_RELAXED);
+}
+}  // namespace
 
 SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
@@ -92,7 +105,9 @@ void SharedMemory::ShutdownCommon() {
 void SharedMemory::InvalidateAllPages() {
   auto global_lock = global_critical_region_.Acquire();
 
-  std::fill(system_page_flags_valid_.begin(), system_page_flags_valid_.end(), uint64_t(0));
+  for (uint64_t& bits : system_page_flags_valid_) {
+    StoreValidBits(bits, 0);
+  }
   std::fill(system_page_flags_valid_and_gpu_written_.begin(),
             system_page_flags_valid_and_gpu_written_.end(), uint64_t(0));
 }
@@ -102,7 +117,9 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
 
   // Pages that are valid only because the CPU uploaded them lose their valid
   // bit here, so the next frame re-reads them from guest memory.
-  system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
+  for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
+    StoreValidBits(system_page_flags_valid_[i], system_page_flags_valid_and_gpu_written_[i]);
+  }
 }
 
 void SharedMemory::ClearCache() {
@@ -302,7 +319,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_
       if (i == valid_block_last && (valid_page_last & 63) != 63) {
         valid_bits &= (uint64_t(1) << ((valid_page_last & 63) + 1)) - 1;
       }
-      system_page_flags_valid_[i] |= valid_bits;
+      StoreValidBits(system_page_flags_valid_[i], system_page_flags_valid_[i] | valid_bits);
       uint64_t& gpu_written = system_page_flags_valid_and_gpu_written_[i];
       gpu_written = written_by_gpu ? (gpu_written | valid_bits) : (gpu_written & ~valid_bits);
     }
@@ -337,14 +354,35 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   watch_range_first_free_ = range;
 }
 
+bool SharedMemory::AreAllPagesValidUnlocked(uint32_t start, uint32_t length) const {
+  uint32_t page_first = start >> page_size_log2_;
+  uint32_t page_last = (start + length - 1) >> page_size_log2_;
+  uint32_t block_first = page_first >> 6;
+  uint32_t block_last = page_last >> 6;
+  for (uint32_t i = block_first; i <= block_last; ++i) {
+    uint64_t range_bits = UINT64_MAX;
+    if (i == block_first) {
+      range_bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
+    }
+    if (i == block_last && (page_last & 63) != 63) {
+      range_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    // Only the GPU thread sets bits; relaxed atomic load avoids global_critical_region_.
+    uint64_t valid = LoadValidBits(system_page_flags_valid_[i]);
+    if ((valid & range_bits) != range_bits) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count) {
   if (ranges == nullptr || !count) {
     return true;
   }
 
-  // Some texture or buffer is empty, for example - safe to draw in this case.
-  std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
-  merged_ranges.reserve(count);
+  // PR #757: fast path — allocate if needed and skip locking/sorting/merging when every page is valid.
+  size_t non_empty_count = 0;
   for (size_t i = 0; i < count; ++i) {
     uint32_t start = ranges[i].first;
     uint32_t length = ranges[i].second;
@@ -354,22 +392,48 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     if (start > kBufferSize || (kBufferSize - start) < length) {
       return false;
     }
-    merged_ranges.emplace_back(start, length);
+    ++non_empty_count;
   }
-  if (merged_ranges.empty()) {
+  if (!non_empty_count) {
     return true;
   }
 
   SCOPE_profile_cpu_f("gpu");
 
-  std::sort(merged_ranges.begin(), merged_ranges.end(),
+  bool all_valid = true;
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t start = ranges[i].first;
+    uint32_t length = ranges[i].second;
+    if (!length) {
+      continue;
+    }
+    if (!EnsureHostGpuMemoryAllocated(start, length)) {
+      return false;
+    }
+    if (all_valid) {
+      all_valid = AreAllPagesValidUnlocked(start, length);
+    }
+  }
+  if (all_valid) {
+    return true;
+  }
+
+  merged_ranges_.clear();
+  merged_ranges_.reserve(non_empty_count);
+  for (size_t i = 0; i < count; ++i) {
+    if (ranges[i].second) {
+      merged_ranges_.push_back(ranges[i]);
+    }
+  }
+
+  std::sort(merged_ranges_.begin(), merged_ranges_.end(),
             [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
               return a.first < b.first;
             });
   size_t merged_write = 0;
-  for (size_t i = 1; i < merged_ranges.size(); ++i) {
-    std::pair<uint32_t, uint32_t>& range_previous = merged_ranges[merged_write];
-    const std::pair<uint32_t, uint32_t>& range_current = merged_ranges[i];
+  for (size_t i = 1; i < merged_ranges_.size(); ++i) {
+    std::pair<uint32_t, uint32_t>& range_previous = merged_ranges_[merged_write];
+    const std::pair<uint32_t, uint32_t>& range_current = merged_ranges_[i];
     uint64_t previous_end = uint64_t(range_previous.first) + uint64_t(range_previous.second);
     uint64_t current_start = uint64_t(range_current.first);
     if (current_start <= previous_end) {
@@ -378,16 +442,10 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
         range_previous.second = uint32_t(current_end - uint64_t(range_previous.first));
       }
     } else {
-      merged_ranges[++merged_write] = range_current;
+      merged_ranges_[++merged_write] = range_current;
     }
   }
-  merged_ranges.resize(merged_write + 1);
-
-  for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
-    if (!EnsureHostGpuMemoryAllocated(range.first, range.second)) {
-      return false;
-    }
-  }
+  merged_ranges_.resize(merged_write + 1);
 
   upload_ranges_.clear();
   auto append_upload_range = [this](uint32_t page_start, uint32_t page_count) {
@@ -405,7 +463,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
   };
   {
     auto global_lock = global_critical_region_.Acquire();
-    for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
+    for (const std::pair<uint32_t, uint32_t>& range : merged_ranges_) {
       uint32_t page_first = range.first >> page_size_log2_;
       uint32_t page_last = (range.first + range.second - 1) >> page_size_log2_;
       uint32_t block_first = page_first >> 6;
@@ -457,7 +515,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
 
   COUNT_profile_set("gpu/shared_memory/request_ranges_count", uint32_t(count));
   COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count",
-                    uint32_t(merged_ranges.size()));
+                    uint32_t(merged_ranges_.size()));
   COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count",
                     uint32_t(upload_ranges_.size()));
 
@@ -524,7 +582,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     if (i == block_last && (page_last & 63) != 63) {
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
-    system_page_flags_valid_[i] &= ~invalidate_bits;
+    StoreValidBits(system_page_flags_valid_[i], system_page_flags_valid_[i] & ~invalidate_bits);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
   }
 

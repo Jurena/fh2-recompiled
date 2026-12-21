@@ -2,10 +2,12 @@ package com.forzahorizon2.android;
 
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.display.DisplayManager;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -84,7 +86,29 @@ public final class GameActivity extends SDLActivity
     // The old stretch: the whole screen without widening the world (aspect 0), as before 0.4.5. A quick fix for
     // screens narrower than 16:9, where the widened mode pushes the minimap and speedometer off the sides.
     private boolean stretchedLegacy;
+    private LinearLayout hudOverlay;
     private TextView fpsLabel;
+    private FrametimeGraphView graphView;
+    private TextView usageLabel;
+    private View quickMenuView;
+    private View[] quickMenuFirstFocus = new View[1];
+    private boolean quickMenuOpen = false;
+    private String activeOverlayMode = GameOptions.OVERLAY_OFF;
+    private boolean initialFrameGenEnabled;
+    private int initialFrameGenMultiplier;
+    private boolean pendingFrameGenEnabled;
+    private int pendingFrameGenMultiplier;
+    private boolean benchUsage;
+    private SecondScreenPresentation secondScreen;
+    private DisplayManager displayManager;
+    private DisplayManager.DisplayListener displayListener;
+    private boolean exitingGame = false;
+    // Last sampled telemetry strings for live mode switches / second screen sync.
+    private volatile String lastUsageText = "GPU --  CPU --  RAM --";
+    private volatile String lastPowerText = "PWR --";
+    private volatile float lastFps = -1f;
+    private volatile float lastFrameMs = -1f;
+    private volatile float lastScreenRate = -1f;
     // When the mouse's pointer capture was last asked for.
     private long lastMouseCapture;
     // A mouse was used since the last one was unplugged.
@@ -109,11 +133,11 @@ public final class GameActivity extends SDLActivity
             finish();
             return;
         }
-        File appRoot = new File(getFilesDir(), "fh2");
         // The extracted folder or the disc image itself (GameIso): the SDK mounts either.
         gameRoot = GameIso.gameDataRoot(this).getAbsolutePath();
-        userRoot = new File(appRoot, "user").getAbsolutePath();
-        cacheRoot = new File(appRoot, "cache").getAbsolutePath();
+        userRoot = AppPaths.userRoot(this).getAbsolutePath();
+        cacheRoot = AppPaths.cacheRoot(this).getAbsolutePath();
+        AppPaths.ensureRuntimeDirs(this);
         new File(userRoot).mkdirs();
         new File(cacheRoot).mkdirs();
         // The native side keeps fh2.toml, the pipeline cache and its logs in the "executable folder", which
@@ -144,23 +168,50 @@ public final class GameActivity extends SDLActivity
         stretched = controls.stretch;
         stretchedLegacy = controls.stretchLegacy;
         layoutSurface();
-        // The bench's fh2.uso shows both lines for that run.
-        boolean benchUsage = getIntent() != null && getIntent().getBooleanExtra("fh2.uso", false);
-        boolean showFps = GameOptions.flag(this, GameOptions.SHOW_FPS) || benchUsage;
-        boolean showUsage = GameOptions.flag(this, GameOptions.SHOW_USAGE) || benchUsage;
-        if (showFps || showUsage) {
-            LinearLayout overlay = new LinearLayout(this);
-            overlay.setOrientation(LinearLayout.VERTICAL);
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
-            lp.setMargins(dp(12), dp(12), 0, 0);
-            root.addView(overlay, lp);
-            if (showFps) showFpsCounter(overlay);
-            if (showUsage) showUsage(overlay);
-        }
-        if (!showUsage) {
-            startUsageMonitor(null);
-        }
+        // Track initial FG state for "Restart required" badge in Quick Menu
+        initialFrameGenEnabled = GameOptions.flag(this, GameOptions.FRAME_GEN);
+        initialFrameGenMultiplier = GameOptions.frameGenMultiplier(this);
+        pendingFrameGenEnabled = initialFrameGenEnabled;
+        pendingFrameGenMultiplier = initialFrameGenMultiplier;
+
+        // The bench's fh2.uso forces full Performance overlay for that run.
+        benchUsage = getIntent() != null && getIntent().getBooleanExtra("fh2.uso", false);
+        activeOverlayMode = benchUsage ? GameOptions.OVERLAY_PERF : GameOptions.overlayMode(this);
+
+        hudOverlay = new LinearLayout(this);
+        hudOverlay.setOrientation(LinearLayout.VERTICAL);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        lp.setMargins(dp(12), dp(12), 0, 0);
+        root.addView(hudOverlay, lp);
+
+        fpsLabel = overlayLabel("-- fps");
+        hudOverlay.addView(fpsLabel, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        graphView = new FrametimeGraphView(this);
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(dp(190), dp(68));
+        gp.topMargin = dp(4);
+        hudOverlay.addView(graphView, gp);
+
+        usageLabel = overlayLabel("GPU --  CPU --  RAM --\nPWR --");
+        LinearLayout.LayoutParams up = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        up.topMargin = dp(2);
+        hudOverlay.addView(usageLabel, up);
+
+        // Quick Menu overlay for top screen (used when Second Screen is OFF or unavailable)
+        quickMenuView = InGameMenuOverlay.buildTopScreenOverlay(this, quickMenuActions, quickMenuFirstFocus);
+        quickMenuView.setVisibility(View.GONE);
+        root.addView(quickMenuView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.FILL));
+
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        setupDisplayListener();
+        syncSecondScreen();
+        applyOverlayMode();
+        startFpsSampler();
+        startUsageMonitor();
         // "Gravar perfil de desempenho (root)": once, in this game, then the option turns itself off.
         if (GameOptions.flag(this, GameOptions.ROOT_PROFILE)) {
             GameOptions.flag(this, GameOptions.ROOT_PROFILE, false);
@@ -190,7 +241,7 @@ public final class GameActivity extends SDLActivity
         if (entries == null || entries.length == 0) {
             return;
         }
-        File backups = new File(Environment.getExternalStorageDirectory(), MainActivity.GAME_FOLDER_NAME + "-saves");
+        File backups = AppPaths.backupsDir(this);
         String stamp = new java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", java.util.Locale.ROOT)
                 .format(new java.util.Date());
         File target = new File(backups, stamp);
@@ -264,7 +315,7 @@ public final class GameActivity extends SDLActivity
         if (fps <= 0) {
             fps = 240;  // "Unlimited": the fastest mode the panel has.
         } else if (GameOptions.flag(this, GameOptions.FRAME_GEN)) {
-            fps *= 2;  // present_frame_gen shows a frame between every two the game makes
+            fps *= GameOptions.frameGenMultiplier(this);  // ZeroFG 1.3 MFG: 2x / 3x / 4x (capped to panel max below)
         }
         Log.i(TAG, "useWholeScreen: fpsLimit=" + fps);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -316,6 +367,39 @@ public final class GameActivity extends SDLActivity
         }
         getWindow().setAttributes(attrs);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        applyGameStateAndFrameRate(fps);
+    }
+
+    // Tells Android 13+ (API 33+) we are actively playing so the scheduler/thermal governor keeps
+    // clocks steady, and tells SurfaceFlinger (API 30+) our exact source frame rate so 30/60 Hz
+    // cadence does not oscillate on 120 Hz panels like the AYN Thor Pro.
+    private void applyGameStateAndFrameRate(int targetFps) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                android.app.GameManager gm = getSystemService(android.app.GameManager.class);
+                if (gm != null) {
+                    gm.setGameState(new android.app.GameState(false,
+                            android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE));
+                    Log.i(TAG, "GameManager.setGameState: GAMEPLAY_INTERRUPTIBLE");
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "GameManager.setGameState", e);
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mSurface != null && targetFps > 0 && targetFps <= 120) {
+            try {
+                android.view.SurfaceHolder holder = mSurface.getHolder();
+                android.view.Surface surface = holder != null ? holder.getSurface() : null;
+                if (surface != null && surface.isValid()) {
+                    surface.setFrameRate((float) targetFps,
+                            android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                            android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+                    Log.i(TAG, "Surface.setFrameRate: " + targetFps + " Hz FIXED_SOURCE");
+                }
+            } catch (Throwable e) {
+                Log.w(TAG, "Surface.setFrameRate", e);
+            }
+        }
     }
 
     /*
@@ -393,6 +477,8 @@ public final class GameActivity extends SDLActivity
         updateTiltListener();
         applyStretch(controls.stretch, controls.stretchLegacy);
         startRelativeHdr();
+        syncSecondScreen();
+        applyOverlayMode();
     }
 
     /*
@@ -513,39 +599,271 @@ public final class GameActivity extends SDLActivity
         return label;
     }
 
-    // Lines under the FPS with the GPU, CPU and RAM use and the power draw, every second, read off the UI thread.
-    private void showUsage(LinearLayout overlay) {
-        TextView usageLabel = overlayLabel("GPU --  CPU --  RAM --\nPWR --");
-        overlay.addView(usageLabel, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        startUsageMonitor(usageLabel);
+    // ---- Quick Menu, Overlays & AYN Thor Second Screen -----------------------------------------------------
+
+    private final InGameMenuOverlay.Actions quickMenuActions = new InGameMenuOverlay.Actions() {
+        @Override
+        public String getOverlayMode() {
+            return activeOverlayMode;
+        }
+
+        @Override
+        public void setOverlayMode(String mode) {
+            activeOverlayMode = mode;
+            GameOptions.setOverlayMode(GameActivity.this, mode, true);
+            applyOverlayMode();
+            if (secondScreen != null) secondScreen.refreshLayout();
+        }
+
+        @Override
+        public boolean isFrameGenEnabled() {
+            return pendingFrameGenEnabled;
+        }
+
+        @Override
+        public void setFrameGenEnabled(boolean enabled) {
+            pendingFrameGenEnabled = enabled;
+            GameOptions.flagCommit(GameActivity.this, GameOptions.FRAME_GEN, enabled);
+            if (secondScreen != null) secondScreen.refreshLayout();
+        }
+
+        @Override
+        public int getFrameGenMultiplier() {
+            return pendingFrameGenMultiplier;
+        }
+
+        @Override
+        public void setFrameGenMultiplier(int multiplier) {
+            int clamped = Math.max(2, Math.min(4, multiplier));
+            pendingFrameGenMultiplier = clamped;
+            GameOptions.setCommit(GameActivity.this, GameOptions.FRAME_GEN_MULTIPLIER, String.valueOf(clamped));
+            if (secondScreen != null) secondScreen.refreshLayout();
+        }
+
+        @Override
+        public boolean isRestartPending() {
+            return pendingFrameGenEnabled != initialFrameGenEnabled
+                    || pendingFrameGenMultiplier != initialFrameGenMultiplier;
+        }
+
+        @Override
+        public void onResume() {
+            closeQuickMenu();
+        }
+
+        @Override
+        public void onRestart() {
+            quitOrRestartGame(true);
+        }
+
+        @Override
+        public void onQuit() {
+            quitOrRestartGame(false);
+        }
+    };
+
+    private boolean isSecondScreenActive() {
+        return secondScreen != null && secondScreen.isShowing();
     }
 
-    // GPU, CPU and RAM use: on the overlay every second when it is shown, and in the session's usage log
-    // (<session>_uso.log, next to the game log) every 5 seconds in any case, so every play session can be read
-    // back afterwards.
-    private void startUsageMonitor(TextView usageLabel) {
+    private void setupDisplayListener() {
+        if (displayManager == null || displayListener != null) return;
+        displayListener = new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int displayId) {
+                clock.post(() -> {
+                    syncSecondScreen();
+                    applyOverlayMode();
+                });
+            }
+
+            @Override
+            public void onDisplayRemoved(int displayId) {
+                clock.post(() -> {
+                    syncSecondScreen();
+                    applyOverlayMode();
+                });
+            }
+
+            @Override
+            public void onDisplayChanged(int displayId) {
+                // Keep presentation alive across refresh changes.
+            }
+        };
+        displayManager.registerDisplayListener(displayListener, clock);
+    }
+
+    private void syncSecondScreen() {
+        if (isFinishing() || isDestroyed() || exitingGame) return;
+        boolean enabled = GameOptions.flag(this, GameOptions.USE_SECOND_SCREEN);
+        Display secondary = enabled ? SecondScreenPresentation.findSecondaryDisplay(this) : null;
+        if (secondary == null) {
+            dismissSecondScreen();
+            return;
+        }
+        if (secondScreen != null && secondScreen.getDisplay() != null
+                && secondScreen.getDisplay().getDisplayId() == secondary.getDisplayId()
+                && secondScreen.isShowing()) {
+            return;
+        }
+        dismissSecondScreen();
+        try {
+            SecondScreenPresentation p = new SecondScreenPresentation(this, secondary, quickMenuActions);
+            p.show();
+            secondScreen = p;
+            Log.i(TAG, "Second screen active: displayId=" + secondary.getDisplayId()
+                    + " (" + secondary.getName() + ")");
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Could not show second screen presentation; falling back to top screen", e);
+            secondScreen = null;
+        }
+    }
+
+    private void dismissSecondScreen() {
+        if (secondScreen != null) {
+            try {
+                if (secondScreen.isShowing()) secondScreen.dismiss();
+            } catch (RuntimeException ignored) {
+            }
+            secondScreen = null;
+        }
+    }
+
+    private void applyOverlayMode() {
+        if (hudOverlay == null) return;
+        boolean onSecond = isSecondScreenActive();
+        boolean isOff = GameOptions.OVERLAY_OFF.equals(activeOverlayMode);
+        boolean showGraph = GameOptions.OVERLAY_GRAPH.equals(activeOverlayMode)
+                || GameOptions.OVERLAY_PERF.equals(activeOverlayMode);
+        boolean showPerf = GameOptions.OVERLAY_PERF.equals(activeOverlayMode);
+
+        // When AYN Thor bottom screen is active, keep the top 1920x1080 screen 100% unobstructed.
+        if (onSecond || isOff) {
+            hudOverlay.setVisibility(View.GONE);
+        } else {
+            hudOverlay.setVisibility(View.VISIBLE);
+            fpsLabel.setVisibility(View.VISIBLE);
+            graphView.setVisibility(showGraph ? View.VISIBLE : View.GONE);
+            usageLabel.setVisibility(showPerf ? View.VISIBLE : View.GONE);
+            usageLabel.setText(lastUsageText + "\n" + lastPowerText);
+        }
+        if (secondScreen != null) {
+            secondScreen.refreshLayout();
+        }
+    }
+
+    private void toggleQuickMenu() {
+        if (isSecondScreenActive()) {
+            secondScreen.setMenuExpanded(!secondScreen.isMenuExpanded());
+            quickMenuOpen = secondScreen.isMenuExpanded();
+            return;
+        }
+        if (quickMenuOpen) {
+            closeQuickMenu();
+        } else {
+            openQuickMenu();
+        }
+    }
+
+    private void openQuickMenu() {
+        quickMenuOpen = true;
+        if (isSecondScreenActive()) {
+            secondScreen.setMenuExpanded(true);
+            return;
+        }
+        if (quickMenuView != null) {
+            ViewGroup cardScroll = (ViewGroup) ((ViewGroup) quickMenuView).getChildAt(0);
+            LinearLayout card = (LinearLayout) cardScroll.getChildAt(0);
+            InGameMenuOverlay.populateControls(this, card, quickMenuActions, quickMenuFirstFocus, true);
+            quickMenuView.setVisibility(View.VISIBLE);
+            quickMenuView.bringToFront();
+            if (quickMenuFirstFocus[0] != null) {
+                quickMenuFirstFocus[0].requestFocus();
+            }
+        }
+    }
+
+    private void closeQuickMenu() {
+        quickMenuOpen = false;
+        if (secondScreen != null) {
+            secondScreen.setMenuExpanded(false);
+        }
+        if (quickMenuView != null) {
+            quickMenuView.setVisibility(View.GONE);
+        }
+        if (mSurface != null) {
+            mSurface.requestFocus();
+        }
+    }
+
+    /**
+     * Cleanly closes the :game process so 100% of RAM, Vulkan state, and guest threads are
+     * released. Passes quick-menu prefs back via Intent extras so MainActivity stays in sync.
+     */
+    private void quitOrRestartGame(boolean restart) {
+        if (exitingGame) return;
+        exitingGame = true;
+        closeQuickMenu();
+        dismissSecondScreen();
+
+        GameOptions.setOverlayMode(this, activeOverlayMode, true);
+        GameOptions.flagCommit(this, GameOptions.FRAME_GEN, pendingFrameGenEnabled);
+        GameOptions.setCommit(this, GameOptions.FRAME_GEN_MULTIPLIER, String.valueOf(pendingFrameGenMultiplier));
+
+        // Brief save-safety beat before launching MainActivity and tearing down :game.
+        Intent launcher = new Intent(this, MainActivity.class);
+        launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        launcher.putExtra("fh2.sync_overlay", activeOverlayMode);
+        launcher.putExtra("fh2.sync_fg", pendingFrameGenEnabled);
+        launcher.putExtra("fh2.sync_fg_mult", pendingFrameGenMultiplier);
+        if (restart) {
+            launcher.putExtra("fh2.restart_game", true);
+        }
+        clock.postDelayed(() -> {
+            try {
+                startActivity(launcher);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Failed to launch MainActivity", e);
+            }
+            finish();
+            clock.postDelayed(() -> {
+                android.os.Process.killProcess(android.os.Process.myPid());
+                System.exit(0);
+            }, 150);
+        }, 120);
+    }
+
+    // GPU, CPU and RAM use: on the overlay / second screen every second, and in the session's usage log
+    // (<session>_uso.log, next to the game log) every 5 seconds in any case.
+    private void startUsageMonitor() {
         UsageMonitor monitor = new UsageMonitor(this);
         String usageLog = sessionLogBase() + "_uso.log";
-        boolean frameGen = GameOptions.flag(this, GameOptions.FRAME_GEN);
+        boolean frameGen = initialFrameGenEnabled;
         Thread reader = new Thread(() -> {
             int tick = 0;
             ScreenRate screenRate = new ScreenRate();
-            while (!isFinishing() && !isDestroyed()) {
+            while (!isFinishing() && !isDestroyed() && !exitingGame) {
                 String text = monitor.sample();
-                monitor.sampleClocks();  // the clocks and their caps go to the log only, not the overlay
+                monitor.sampleClocks();
                 float fps;
                 try {
                     fps = nativeFps();
                 } catch (UnsatisfiedLinkError e) {
                     fps = -1;
                 }
-                String power = monitor.power(fps);  // battery watts and fps per watt, on a second line
-                if (usageLabel != null) {
-                    clock.post(() -> usageLabel.setText(text + "\n" + power));
-                }
+                String power = monitor.power(fps);
+                lastUsageText = text;
+                lastPowerText = power;
+                clock.post(() -> {
+                    if (usageLabel != null && GameOptions.OVERLAY_PERF.equals(activeOverlayMode)
+                            && !isSecondScreenActive()) {
+                        usageLabel.setText(text + "\n" + power);
+                    }
+                    if (secondScreen != null && secondScreen.isShowing()) {
+                        secondScreen.updateUsage(text, power);
+                    }
+                });
                 if (++tick % 5 == 0) {
-                    // With frame generation, the rate the screen shows next to the game's.
                     float screen = frameGen ? screenRate.sample() : -1;
                     String line = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.ROOT)
                             .format(new java.util.Date()) +
@@ -573,11 +891,10 @@ public final class GameActivity extends SDLActivity
 
     private String sessionLogBase;
 
-    // Internal storage/jogos/fh2-logs/fh2_<date>_<time>: one game log and one usage log per session, readable with
-    // adb (the SDK's own log file is in the app's private folder). Keeps the newest 40 files.
+    // AppPaths.logsDir (default: Internal storage/jogos/fh2-logs)/fh2_<date>_<time>. Keeps the newest 40 files.
     private String sessionLogBase() {
         if (sessionLogBase == null) {
-            File dir = new File(Environment.getExternalStorageDirectory(), "jogos/fh2-logs");
+            File dir = AppPaths.logsDir(this);
             dir.mkdirs();
             File[] old = dir.listFiles();
             if (old != null && old.length > 40) {
@@ -612,20 +929,17 @@ public final class GameActivity extends SDLActivity
         }
     }
 
-    // A corner label with the game's FPS and frame time, every half second (NFSMW-Recompiled-Mobile's counter).
-    // With frame generation, also the rate the screen shows ("30 fps -> 60").
-    private void showFpsCounter(LinearLayout overlay) {
-        boolean frameGen = GameOptions.flag(this, GameOptions.FRAME_GEN);
+    // High-frequency FPS + frametime sampler feeding both the top-screen overlay/graph and SecondScreenPresentation.
+    private void startFpsSampler() {
+        boolean frameGen = initialFrameGenEnabled;
         ScreenRate screenRate = new ScreenRate();
-        fpsLabel = overlayLabel("-- fps");
-        overlay.addView(fpsLabel, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         clock.post(new Runnable() {
-            // setText relayouts the label even with the same text, and a steady FPS is the usual case.
             private String last = "";
+            private int labelTick = 0;
 
             @Override
             public void run() {
+                if (isFinishing() || isDestroyed() || exitingGame) return;
                 float fps;
                 float ms;
                 try {
@@ -634,15 +948,34 @@ public final class GameActivity extends SDLActivity
                 } catch (UnsatisfiedLinkError e) {
                     fps = ms = -1;
                 }
-                float screen = frameGen ? screenRate.sample() : -1;
-                String text = fps < 0 ? "-- fps"
-                        : screen >= 0 ? String.format(java.util.Locale.ROOT, "%.0f fps \u2192 %.0f  %.1f ms", fps, screen, ms)
-                        : String.format(java.util.Locale.ROOT, "%.0f fps  %.1f ms", fps, ms);
-                if (!text.equals(last)) {
-                    fpsLabel.setText(text);
-                    last = text;
+                lastFps = fps;
+                lastFrameMs = ms;
+                boolean needGraph = GameOptions.OVERLAY_GRAPH.equals(activeOverlayMode)
+                        || GameOptions.OVERLAY_PERF.equals(activeOverlayMode);
+                if (ms > 0f && needGraph) {
+                    if (!isSecondScreenActive() && graphView != null) {
+                        graphView.addSample(ms);
+                    }
                 }
-                clock.postDelayed(this, 500);
+                // Update text labels every ~500 ms (or immediately if second screen active for smooth graph).
+                if (++labelTick % 2 == 1) {
+                    float screen = frameGen ? screenRate.sample() : -1;
+                    lastScreenRate = screen;
+                    if (!isSecondScreenActive() && fpsLabel != null
+                            && !GameOptions.OVERLAY_OFF.equals(activeOverlayMode)) {
+                        String text = fps < 0 ? "-- fps"
+                                : screen >= 0 ? String.format(java.util.Locale.ROOT, "%.0f fps \u2192 %.0f  %.1f ms", fps, screen, ms)
+                                : String.format(java.util.Locale.ROOT, "%.0f fps  %.1f ms", fps, ms);
+                        if (!text.equals(last)) {
+                            fpsLabel.setText(text);
+                            last = text;
+                        }
+                    }
+                }
+                if (secondScreen != null && secondScreen.isShowing()) {
+                    secondScreen.updateFps(fps, ms, lastScreenRate);
+                }
+                clock.postDelayed(this, 250);
             }
         });
     }
@@ -666,8 +999,11 @@ public final class GameActivity extends SDLActivity
     protected String[] getArguments() {
         List<String> args = new ArrayList<>();
         args.add("--game_data_root=" + gameRoot);
-        // From an ISO, the native renderer also looks for fh2_shaders.nfsp in the game folder.
-        args.add("--fh2_nativo_biblioteca_dir=" + MainActivity.gameRoot().getAbsolutePath());
+        // Look for fh2_shaders.nfsp using SHADER_PATH override first, then next to the game folder/ISO.
+        File shaderLib = GameFolderDiscovery.shaderLibraryFor(this, new File(gameRoot), MainActivity.gameRoot());
+        File shaderDir = shaderLib != null ? shaderLib.getParentFile() : GameFolderDiscovery.shaderDirFor(new File(gameRoot));
+        if (shaderDir == null) shaderDir = MainActivity.resolvedGameRoot(this);
+        args.add("--fh2_nativo_biblioteca_dir=" + shaderDir.getAbsolutePath());
         args.add("--user_data_root=" + userRoot);
         args.add("--cache_root=" + cacheRoot);
         // The launcher's options win over fh2.toml.
@@ -823,12 +1159,32 @@ public final class GameActivity extends SDLActivity
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                toggleQuickMenu();
+            }
+            return true;
+        }
+        if (quickMenuOpen && !isSecondScreenActive()) {
+            // Keep D-pad/A/B focus inside the Quick Menu card instead of leaking to SDL.
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B
+                    && event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                closeQuickMenu();
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
         if (isGamepad(event.getDevice())) {
             controls.onGamepadActive();
         } else if (isKeyboard(event.getDevice()) && !event.isSystem()) {
             controls.onKeyboardActive();
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public void onBackPressed() {
+        toggleQuickMenu();
     }
 
     @Override
@@ -1104,6 +1460,11 @@ public final class GameActivity extends SDLActivity
 
     @Override
     protected void onDestroy() {
+        if (displayManager != null && displayListener != null) {
+            displayManager.unregisterDisplayListener(displayListener);
+            displayListener = null;
+        }
+        dismissSecondScreen();
         clock.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

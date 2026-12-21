@@ -326,6 +326,7 @@ std::vector<AffinityRule> ParseRules(const std::string& text) {
 void AffinityLoop(std::vector<AffinityRule> rules) {
   pthread_setname_np(pthread_self(), "fh2 afinidade");
   std::map<int, std::string> applied;  // tid -> rule prefix last applied
+  std::map<int, uint32_t> resets;      // tid -> count of OS resets since last log
   while (true) {
     for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
       const int tid = std::atoi(entry.path().filename().c_str());
@@ -339,11 +340,15 @@ void AffinityLoop(std::vector<AffinityRule> rules) {
         cpu_set_t current;
         if (sched_getaffinity(tid, sizeof(current), &current) == 0 && !CPU_EQUAL(&current, &rule.cores)) {
           sched_setaffinity(tid, sizeof(rule.cores), &rule.cores);
-          if (applied[tid] != rule.prefix || rule.prefix.size()) {
+          if (applied[tid] != rule.prefix) {
             if (!rule.prefix.empty()) {
               REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}'", name, tid, rule.prefix);
             }
             applied[tid] = rule.prefix;
+            resets[tid] = 0;
+          } else if (!rule.prefix.empty() && (++resets[tid] % 30u) == 0u) {
+            REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}' (reaplicada {} veces tras cambio del SO)", name, tid,
+                        rule.prefix, resets[tid]);
           }
         }
         break;
@@ -568,12 +573,23 @@ extern "C" void fh2_android_fotograma(int64_t periodo_ns) {
     it = std::find(a.tids.begin(), a.tids.end(), it->first) == a.tids.end() ? a.cpu_ns.erase(it) : std::next(it);
   }
   if (trabalho <= 0) return;  // the first Swap after the session's threads changed
-  trabalho = std::min(trabalho, periodo_ns);
-  a.report_actual(a.session, trabalho);
-  if (++a.reports == 300) {
-    REXLOG_INFO("[adpf] 300 quadros relatados (ultimo: trabalho {:.1f} ms em {:.1f} ms, alvo {:.1f} ms)",
-                double(trabalho) / 1e6, double(periodo_ns) / 1e6, double(a.target_ns) / 1e6);
-  }
+    // Report actual work duration: use the busiest session thread's CPU time when the frame
+    // met its deadline, and ramp above target when the frame actually slipped past its frame
+    // budget (e.g. GPU-bound at 35-45 ms while CPU is 15 ms). Without the slip boost, ADPF
+    // sees 15 ms < 28.3 ms target and drops clocks during heavy races.
+    const int64_t budget_ns = int64_t(double(a.target_ns) / 0.85);
+    int64_t reported_ns = trabalho;
+    if (budget_ns > 0 && periodo_ns > budget_ns + budget_ns / 20) {
+      const int64_t slip_ns = std::min(periodo_ns - budget_ns, budget_ns);
+      reported_ns = std::max(trabalho, a.target_ns + slip_ns);
+    }
+    reported_ns = std::min(reported_ns, budget_ns * 2);
+    a.report_actual(a.session, reported_ns);
+    if (++a.reports == 300) {
+      REXLOG_INFO("[adpf] 300 quadros relatados (ultimo: cpu {:.1f} ms, reportado {:.1f} ms em {:.1f} ms, alvo {:.1f} ms)",
+                  double(trabalho) / 1e6, double(reported_ns) / 1e6, double(periodo_ns) / 1e6,
+                  double(a.target_ns) / 1e6);
+    }
 }
 
 // 'jogo-rapido': the busiest game thread alone on the fastest core, the ring on its own big core.

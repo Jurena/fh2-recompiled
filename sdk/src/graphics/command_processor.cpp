@@ -10,7 +10,9 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cinttypes>
 #include <climits>
 #include <chrono>
@@ -641,9 +643,53 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
 
 void CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                              uint32_t num_registers) {
-  for (uint32_t i = 0; i < num_registers; ++i) {
-    uint32_t data = memory::load_and_swap<uint32_t>(base + i);
-    WriteRegister(start_index + i, data);
+  // PR #763: bulk copy register runs that have no WriteRegister side effects.
+  // Keep XE_GPU_REG_RB_SURFACE_INFO per-register to preserve FH2's MSAA cap!
+  constexpr uint32_t kRegCount = RegisterFile::kRegisterCount;
+  using RegBits = std::array<uint64_t, (kRegCount + 63) / 64>;
+  static const RegBits kPerRegister = [] {
+    RegBits bits{};
+    auto set_range = [&](uint32_t first, uint32_t last) {
+      for (uint32_t i = first; i <= last && i < kRegCount; ++i) {
+        bits[i >> 6] |= uint64_t(1) << (i & 63);
+      }
+    };
+    set_range(XE_GPU_REG_RB_SURFACE_INFO, XE_GPU_REG_RB_SURFACE_INFO);
+    set_range(XE_GPU_REG_SCRATCH_REG0, XE_GPU_REG_SCRATCH_REG7);
+    set_range(XE_GPU_REG_COHER_STATUS_HOST, XE_GPU_REG_COHER_STATUS_HOST);
+    set_range(XE_GPU_REG_DC_LUT_RW_INDEX, XE_GPU_REG_DC_LUT_30_COLOR);
+    set_range(XE_GPU_REG_SHADER_CONSTANT_000_X, XE_GPU_REG_SHADER_CONSTANT_511_W);
+    set_range(XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0, XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5);
+    set_range(XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031, XE_GPU_REG_SHADER_CONSTANT_LOOP_31);
+    return bits;
+  }();
+  auto find_next = [&](uint32_t index, uint32_t end) {
+    while (index < end) {
+      const uint64_t word = kPerRegister[index >> 6] >> (index & 63);
+      if (word != 0) {
+        return std::min(end, index + uint32_t(std::countr_zero(word)));
+      }
+      index = (index | 63) + 1;
+    }
+    return end;
+  };
+  const uint32_t end = start_index + num_registers;
+  const uint32_t file_end = std::min(end, kRegCount);
+  uint32_t index = start_index;
+  while (index < file_end) {
+    const uint32_t next = find_next(index, file_end);
+    if (next != index) {
+      memory::copy_and_swap(register_file_->values + index, base + (index - start_index),
+                            next - index);
+      index = next;
+    }
+    if (index < file_end) {
+      WriteRegister(index, memory::load_and_swap<uint32_t>(base + (index - start_index)));
+      ++index;
+    }
+  }
+  for (; index < end; ++index) {
+    WriteRegister(index, memory::load_and_swap<uint32_t>(base + (index - start_index)));
   }
 }
 

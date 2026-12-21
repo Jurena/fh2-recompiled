@@ -2449,8 +2449,9 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   image_create_info.arrayLayers = 1;
   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT;
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -2840,12 +2841,14 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
         // Paints the frame in the middle in place of the guest output.
         const auto paint_frame_in_the_middle = [&]() {
           // The passes recorded in this paint read the real frame: this submission keeps it referenced.
+          const uint32_t out_slot = std::min(frame_gen_.active_output_index,
+                                             FrameGen::kMaxIntermediates - 1);
           paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_index].first =
               current_paint_submission_index;
-          guest_output_image = frame_gen_.output;
-          guest_output_image_paint_ref_index = PaintContext::kGuestOutputPaintRefFrameGen;
+          guest_output_image = frame_gen_.outputs[out_slot];
+          guest_output_image_paint_ref_index = PaintContext::kGuestOutputPaintRefFrameGen + out_slot;
           paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_index] =
-              std::make_pair(uint64_t(0), frame_gen_.output);
+              std::make_pair(uint64_t(0), frame_gen_.outputs[out_slot]);
         };
         const int32_t debug_mode = FrameGenDebugMode();
         if (paint_intermediate_ && debug_mode == 1 && frame_gen_.history_sequence &&
@@ -2854,8 +2857,13 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
           intermediate_painted_ = true;
         } else if (paint_intermediate_ &&
                    FrameGenRecordIntermediate(draw_command_buffer, guest_output_set,
-                                              guest_output_image->image(), guest_output_motion,
-                                              sequence)) {
+                                              guest_output_image->image(),
+                                              guest_output_image->view(),
+                                              guest_output_motion,
+                                              sequence,
+                                              current_paint_submission_index,
+                                              paint_intermediate_index_,
+                                              paint_intermediate_count_)) {
           paint_frame_in_the_middle();
           intermediate_painted_ = true;
         } else {

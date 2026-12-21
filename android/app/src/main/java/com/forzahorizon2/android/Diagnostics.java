@@ -433,7 +433,7 @@ final class Diagnostics {
             add(zip, "relatorio.txt", info.toString().getBytes(StandardCharsets.UTF_8));
             add(zip, "gpu.json", gpu().toString(2).getBytes(StandardCharsets.UTF_8));
             addFile(zip, "last-java-crash.txt", new File(context.getFilesDir(), "last-java-crash.txt"));
-            File logs = new File(context.getFilesDir(), "fh2/user/logs");
+            File logs = new File(AppPaths.userRoot(context), "logs");
             File[] nativeLogs = logs.listFiles(file -> file.isFile() && file.getName().endsWith(".log"));
             if (nativeLogs != null) {
                 Arrays.sort(nativeLogs, Comparator.comparingLong(File::lastModified).reversed());
@@ -441,7 +441,7 @@ final class Diagnostics {
             }
             // The play sessions' own logs (GameActivity.sessionLogBase): the game log and the usage log of the
             // newest two, recut at their start and end like the others.
-            for (File session : newestSessions(2)) {
+            for (File session : newestSessions(context, 2)) {
                 addFile(zip, "sessao/" + session.getName(), session);
                 File usage = new File(session.getParentFile(), session.getName().replace(".log", "_uso.log"));
                 addFile(zip, "sessao/" + usage.getName(), usage);
@@ -457,14 +457,25 @@ final class Diagnostics {
         return report;
     }
 
-    // Internal storage/jogos/fh2-logs, where GameActivity writes one game log per session (fh2_<date>_<time>.log,
-    // next to its _uso.log). Newest first.
+    // Internal storage/jogos/fh2-logs (or custom AppPaths.logsDir), where GameActivity writes one game log per session.
     static File sessionLogFolder() {
-        return new File(android.os.Environment.getExternalStorageDirectory(), "jogos/fh2-logs");
+        return AppPaths.defaultLogsDir();
+    }
+
+    static File sessionLogFolder(Context context) {
+        return AppPaths.logsDir(context);
     }
 
     static File[] newestSessions(int count) {
         File[] logs = sessionLogFolder().listFiles(file -> file.isFile() && file.getName().startsWith("fh2_")
+                && file.getName().endsWith(".log") && !file.getName().endsWith("_uso.log"));
+        if (logs == null) return new File[0];
+        Arrays.sort(logs, Comparator.comparingLong(File::lastModified).reversed());
+        return Arrays.copyOf(logs, Math.min(count, logs.length));
+    }
+
+    static File[] newestSessions(Context context, int count) {
+        File[] logs = sessionLogFolder(context).listFiles(file -> file.isFile() && file.getName().startsWith("fh2_")
                 && file.getName().endsWith(".log") && !file.getName().endsWith("_uso.log"));
         if (logs == null) return new File[0];
         Arrays.sort(logs, Comparator.comparingLong(File::lastModified).reversed());

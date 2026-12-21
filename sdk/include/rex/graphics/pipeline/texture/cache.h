@@ -561,6 +561,7 @@ class TextureCache {
                           PendingSharedMemoryRange* pending_ranges_out,
                           size_t& pending_range_count_out);
   bool CommitPreparedTextureLoad(const PendingTextureLoad& pending_load);
+  bool IsTextureBindingOutdated(const TextureBinding& binding) const;
 
   void UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t subtract);
 
@@ -619,6 +620,8 @@ class TextureCache {
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
   // constants again and again.
   uint32_t texture_bindings_in_sync_ = 0;
+  // PR #762: bindings to check for outdated textures on their next use.
+  uint32_t texture_bindings_outdated_check_ = 0;
 };
 
 }  // namespace rex::graphics

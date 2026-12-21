@@ -93,6 +93,117 @@ final class GpuDrivers {
         return gpuName(context).toLowerCase(Locale.ROOT).contains("adreno");
     }
 
+    static boolean isAdreno7xx(Context context) {
+        return gpuName(context).toLowerCase(Locale.ROOT).matches(".*adreno\\s*7\\d\\d.*");
+    }
+
+    static boolean isTurnipSelected(Context context) {
+        String chosen = GameOptions.get(context, GameOptions.DRIVER);
+        Driver d = find(context, chosen);
+        return d != null && d.isTurnip();
+    }
+
+    /** Short GPU-family driver guidance shown on the Performance page. */
+    static String recommendation(Context context) {
+        String name = gpuName(context);
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.contains("adreno")) {
+            if (lower.matches(".*adreno\\s*7\\d\\d.*")) {
+                return name + ": Use Mesa Turnip (recommended: Mr. Purple T31v1 for native ports, T31v2, or StevenMXZ Turnip v27.0.0-R4; if glitches appear try TU_DEBUG=noubwc). Avoid Balemuni Apex v2 and R4-patch. Pipeline caches are cleared automatically when switching drivers.";
+            }
+            if (lower.matches(".*adreno\\s*6\\d\\d.*")) {
+                return name + ": Use Mesa Turnip (libadrenotools) instead of the stock driver for better performance and shader support. Pipeline caches are cleared automatically when switching drivers.";
+            }
+            if (lower.matches(".*adreno\\s*8\\d\\d.*")) {
+                return name + ": Use an Adreno 8xx-compatible Mesa Turnip build when available (or the system driver until tested). Pipeline caches are cleared automatically when switching drivers.";
+            }
+            return name + ": Custom Mesa Turnip packages are recommended via libadrenotools. Pipeline caches are cleared automatically when switching drivers.";
+        }
+        if (lower.contains("mali") || lower.contains("immortalis") || lower.contains("xclipse")) {
+            return name + ": Use the system driver (Turnip/adrenotools is Adreno-only). Pipeline caches are cleared automatically when switching drivers.";
+        }
+        return null;
+    }
+
+    /**
+     * Removes stale Vulkan pipeline and shader caches when switching drivers so the new driver
+     * never loads incompatible binaries or crashes on startup. Saves, fh2.toml and achievements
+     * are left untouched.
+     *
+     * @return number of cache files removed
+     */
+    static int clearDriverCaches(Context context) {
+        int removed = 0;
+        File cacheDir = AppPaths.cacheRoot(context);
+        removed += clearCacheContents(cacheDir);
+        File userDir = AppPaths.userRoot(context);
+        removed += clearDriverCacheFiles(userDir);
+        // Also clear Vulkan shader cache files Android/drivers may store under app cache dir.
+        File extCache = context.getCacheDir();
+        if (extCache != null && extCache.isDirectory()) {
+            File[] children = extCache.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    String n = child.getName().toLowerCase(Locale.ROOT);
+                    if (n.endsWith(".vk.xpso") || n.endsWith(".xpso") || n.endsWith(".xsh")
+                            || n.contains("pipeline") || n.contains("shader_cache")
+                            || n.contains("mesa_shader_cache")) {
+                        removed += deleteCount(child);
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "Cleared " + removed + " driver/pipeline cache entries");
+        return removed;
+    }
+
+    private static int clearCacheContents(File dir) {
+        if (dir == null || !dir.isDirectory()) return 0;
+        int removed = 0;
+        File[] children = dir.listFiles();
+        if (children == null) return 0;
+        for (File child : children) {
+            removed += deleteCount(child);
+        }
+        return removed;
+    }
+
+    private static int clearDriverCacheFiles(File dir) {
+        if (dir == null || !dir.isDirectory()) return 0;
+        int removed = 0;
+        File[] children = dir.listFiles();
+        if (children == null) return 0;
+        for (File child : children) {
+            String n = child.getName().toLowerCase(Locale.ROOT);
+            if (child.isDirectory()) {
+                if (n.equals("cache") || n.equals("shader_cache") || n.equals("pipeline_cache")) {
+                    removed += deleteCount(child);
+                }
+            } else if (n.endsWith(".vk.xpso") || n.endsWith(".xpso") || n.endsWith(".xsh")
+                    || n.endsWith(".vkcache") || n.contains("pipeline_cache")
+                    || n.contains("shader_cache")) {
+                removed += deleteCount(child);
+            }
+        }
+        return removed;
+    }
+
+    private static int deleteCount(File file) {
+        int count = 0;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    count += deleteCount(child);
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        file.setWritable(true, true);
+        if (file.delete()) count++;
+        return count;
+    }
+
     private static String askEgl() {
         EGLDisplay display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
         if (display == EGL14.EGL_NO_DISPLAY) {

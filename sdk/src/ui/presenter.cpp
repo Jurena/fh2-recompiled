@@ -175,10 +175,15 @@ REXCVAR_DEFINE_BOOL(present_frame_gen, false, "UI/Presenter",
  * frames. With FIFO the present waits for its vblank anyway; the margin only keeps the real frame from
  * missing it when the GPU work of the paint runs a little long.
  */
-REXCVAR_DEFINE_DOUBLE(present_frame_gen_margen_ms, 2.0, "UI/Presenter",
-                      "present_frame_gen: cuantos ms antes de la mitad del intervalo entre fotogramas del "
-                      "juego se presenta el fotograma real")
+REXCVAR_DEFINE_DOUBLE(present_frame_gen_margen_ms, 1.0, "UI/Presenter",
+                      "present_frame_gen: cuantos ms antes de la fraccion del intervalo entre fotogramas del "
+                      "juego se presenta cada fotograma")
     .range(0.0, 20.0);
+
+REXCVAR_DEFINE_INT32(present_frame_gen_multiplier, 2, "UI/Presenter",
+                     "present_frame_gen: multiplicador de fotogramas ZeroFG 1.3 (2 = 2x, 3 = 3x, 4 = 4x)")
+    .range(2, 4)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(present_letterbox, true, "UI/Presenter",
                     "Enable letterboxing for non-native aspect ratios");
@@ -1933,9 +1938,9 @@ void Presenter::RequestPaintFromPaintThread() {
 }
 
 void Presenter::PaintFromPaintThread() {
-  // One paint with the usual handling around it. intermediate: present_frame_gen's frame in the middle;
+  // One paint with the usual handling around it. intermediate: present_frame_gen's generated frame;
   // returns whether it was painted (false: the real frame was painted instead, or nothing was).
-  const auto paint = [this](bool intermediate) {
+  const auto paint = [this](bool intermediate, uint32_t phase_index = 0, uint32_t phase_count = 1) {
     PaintResult paint_result = PaintResult::kNotPresented;
     bool intermediate_painted = false;
     {
@@ -1955,11 +1960,15 @@ void Presenter::PaintFromPaintThread() {
         case PaintMode::kGuestOutputThreadImmediately:
           if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
             paint_intermediate_ = intermediate;
+            paint_intermediate_index_ = phase_index;
+            paint_intermediate_count_ = phase_count;
             intermediate_painted_ = false;
             paint_result = PaintAndPresent(false);
             intermediate_painted = intermediate_painted_ && (paint_result == PaintResult::kPresented ||
                                                              paint_result == PaintResult::kPresentedSuboptimal);
             paint_intermediate_ = false;
+            paint_intermediate_index_ = 0;
+            paint_intermediate_count_ = 1;
             intermediate_painted_ = false;
             if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
               RequestPaintOrConnectionRecoveryViaWindow(true);
@@ -1980,11 +1989,9 @@ void Presenter::PaintFromPaintThread() {
   };
 
   /*
-   * present_frame_gen: the frame in the middle as soon as the new guest frame arrives, the real one half
-   * an interval later. The interval is the measured one between guest frames (smoothed), so the two
-   * presents split it evenly whatever the panel's rate; with FIFO each one also waits for its vblank. A
-   * frame after a pause (loading, a menu) is not interpolated: the previous one is too old to be its
-   * neighbor.
+   * present_frame_gen: generate M - 1 intermediate frames (2x -> 1, 3x -> 2, 4x -> 3) evenly across
+   * the smoothed interval between guest frames, followed by the real frame. ZeroFG 1.3 reuses the
+   * per-pair optical flow for phases > 0 when previous/current sequence match.
    */
   if (REXCVAR_GET(present_frame_gen) && IsFrameGenAvailable()) {
     const auto arrival = std::chrono::steady_clock::now();
@@ -1997,32 +2004,45 @@ void Presenter::PaintFromPaintThread() {
       frame_gen_interval_ms_ += (since_last_ms - frame_gen_interval_ms_) * 0.1;
     }
     const bool steady = since_last_ms < 100.0 && since_last_ms < frame_gen_interval_ms_ * 2.5;
-    if (steady && paint(true)) {
-      const auto intermediate_done = std::chrono::steady_clock::now();
-      const double wait_ms = frame_gen_interval_ms_ * 0.5 - REXCVAR_GET(present_frame_gen_margen_ms);
-      if (wait_ms > 0.0) {
-        std::this_thread::sleep_until(arrival + std::chrono::microseconds(int64_t(wait_ms * 1000.0)));
+    const int32_t mult = std::clamp(FrameGenMultiplier(), 2, 4);
+    const uint32_t intermediates = uint32_t(mult - 1);
+    const double margin_ms = REXCVAR_GET(present_frame_gen_margen_ms);
+    if (steady && paint(true, 0, intermediates)) {
+      auto last_intermediate_done = std::chrono::steady_clock::now();
+      for (uint32_t k = 1; k < intermediates; ++k) {
+        const double wait_ms =
+            frame_gen_interval_ms_ * (double(k) / double(mult)) - margin_ms;
+        if (wait_ms > 0.0) {
+          std::this_thread::sleep_until(
+              arrival + std::chrono::microseconds(int64_t(wait_ms * 1000.0)));
+        }
+        if (paint(true, k, intermediates)) {
+          last_intermediate_done = std::chrono::steady_clock::now();
+        }
       }
-      paint(false);
-      // The pace as it came out, between the ends of the presents (each may wait for its vblank): from the
-      // frame in the middle to the real one, and from the real one to the next frame in the middle.
+      const double real_wait_ms =
+          frame_gen_interval_ms_ * (double(intermediates) / double(mult)) - margin_ms;
+      if (real_wait_ms > 0.0) {
+        std::this_thread::sleep_until(
+            arrival + std::chrono::microseconds(int64_t(real_wait_ms * 1000.0)));
+      }
+      paint(false, 0, intermediates);
       const auto real_done = std::chrono::steady_clock::now();
-      frame_gen_pace_[0].Add(std::chrono::duration<double, std::milli>(real_done - intermediate_done).count());
+      frame_gen_pace_[0].Add(
+          std::chrono::duration<double, std::milli>(real_done - last_intermediate_done).count());
       if (frame_gen_last_real_done_ != std::chrono::steady_clock::time_point{}) {
         frame_gen_pace_[1].Add(
-            std::chrono::duration<double, std::milli>(intermediate_done - frame_gen_last_real_done_).count());
+            std::chrono::duration<double, std::milli>(last_intermediate_done - frame_gen_last_real_done_).count());
       }
       frame_gen_last_real_done_ = real_done;
     } else if (!steady) {
-      paint(false);
+      paint(false, 0, intermediates);
     }
-    // (Steady but nothing in the middle: the implementation had no previous frame and painted the real one
-    // itself.)
     if (++frame_gen_log_counter_ % 600 == 0) {
       REXLOG_INFO(
-          "[presentador] frame gen: intervalo medio entre fotogramas del juego {:.2f} ms; intermedio -> real "
+          "[presentador] frame gen ({}x): intervalo medio entre fotogramas del juego {:.2f} ms; intermedio -> real "
           "{:.1f} ms ({:.1f}-{:.1f}), real -> intermedio {:.1f} ms ({:.1f}-{:.1f}), {} pares",
-          frame_gen_interval_ms_, frame_gen_pace_[0].Mean(), frame_gen_pace_[0].min, frame_gen_pace_[0].max,
+          mult, frame_gen_interval_ms_, frame_gen_pace_[0].Mean(), frame_gen_pace_[0].min, frame_gen_pace_[0].max,
           frame_gen_pace_[1].Mean(), frame_gen_pace_[1].min, frame_gen_pace_[1].max, frame_gen_pace_[0].count);
       frame_gen_pace_[0] = {};
       frame_gen_pace_[1] = {};

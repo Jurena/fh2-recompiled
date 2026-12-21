@@ -27,15 +27,23 @@ final class SaveTransfer {
     }
 
     static File userRoot(Context context) {
-        return new File(new File(context.getFilesDir(), "fh2"), "user");
+        return AppPaths.userRoot(context);
     }
 
     static File backupsFolder() {
-        return new File(Environment.getExternalStorageDirectory(), MainActivity.GAME_FOLDER_NAME + "-saves");
+        return AppPaths.defaultBackupsDir();
+    }
+
+    static File backupsFolder(Context context) {
+        return AppPaths.backupsDir(context);
     }
 
     static File exportsFolder() {
-        return new File(Environment.getExternalStorageDirectory(), MainActivity.GAME_FOLDER_NAME + "-saves-exportados");
+        return AppPaths.defaultExportsDir();
+    }
+
+    static File exportsFolder(Context context) {
+        return AppPaths.exportsDir(context);
     }
 
     /*
@@ -70,8 +78,14 @@ final class SaveTransfer {
 
     /** The save folders that can be imported, newest first: exports, then automatic backups. */
     static List<File> importable() {
+        return importable(null);
+    }
+
+    static List<File> importable(Context context) {
         List<File> all = new ArrayList<>();
-        for (File folder : new File[] {exportsFolder(), backupsFolder()}) {
+        File exp = context != null ? exportsFolder(context) : exportsFolder();
+        File bak = context != null ? backupsFolder(context) : backupsFolder();
+        for (File folder : new File[] {exp, bak}) {
             File[] found = folder.listFiles(f -> f.isDirectory() && hasSave(f));
             if (found == null) continue;
             Arrays.sort(found, (a, b) -> b.getName().compareTo(a.getName()));  // the names are dates
@@ -93,8 +107,9 @@ final class SaveTransfer {
         }
         String stamp = new java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", java.util.Locale.ROOT)
                 .format(new java.util.Date());
-        hideFromGallery(exportsFolder());
-        File target = new File(exportsFolder(), stamp);
+        File exports = exportsFolder(context);
+        hideFromGallery(exports);
+        File target = new File(exports, stamp);
         for (File entry : entries) {
             copyEntry(entry, new File(target, entry.getName()));
         }

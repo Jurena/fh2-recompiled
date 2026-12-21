@@ -782,7 +782,10 @@ class Presenter {
    * half a frame later the real one. Both flags belong to whoever paints (paint_mode_mutex_).
    */
   virtual bool IsFrameGenAvailable() const { return false; }
+  virtual int32_t FrameGenMultiplier() const { return 1; }
   bool paint_intermediate_ = false;
+  uint32_t paint_intermediate_index_ = 0;
+  uint32_t paint_intermediate_count_ = 1;
   bool intermediate_painted_ = false;
 
   // For calling from the painting implementations if requested.

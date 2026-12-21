@@ -25,10 +25,17 @@ final class GameOptions {
     // Display
     static final String RESOLUTION = "resolution";          // "480p", "720p", "native": size of the presented buffer
     static final String SHOW_FPS = "show_fps";
-    static final String SHOW_USAGE = "show_usage";            // GPU, CPU and RAM use under the FPS (UsageMonitor)
+    static final String SHOW_USAGE = "show_usage";            // legacy: migrated to OVERLAY_MODE
+    static final String OVERLAY_MODE = "overlay_mode";        // "off", "fps", "graph", "perf"
+    static final String OVERLAY_OFF = "off";
+    static final String OVERLAY_FPS = "fps";
+    static final String OVERLAY_GRAPH = "graph";
+    static final String OVERLAY_PERF = "perf";
+    static final String USE_SECOND_SCREEN = "use_second_screen";  // AYN Thor presentation display, default ON if available
     static final String PRESENT_MODE = "present_mode";        // "fifo" (vsync) or "mailbox"
     static final String PRESENT_THREAD = "present_thread";    // present_hilo_propio, off by default (unstable)
     static final String FRAME_GEN = "frame_gen";              // present_frame_gen: a frame between every two, off
+    static final String FRAME_GEN_MULTIPLIER = "frame_gen_multiplier";  // "2", "3", "4" (ZeroFG 1.3 MFG)
     // present_hdr: HDR10 output, offered only where the display reports HDR10 (hdrCapabilities)
     static final String HDR = "hdr";
     static final String HDR_PAPER_WHITE = "hdr_paper_white";  // present_hdr_paper_white_nits: the HUD's and menus' white
@@ -112,6 +119,7 @@ final class GameOptions {
     static final String RESOLVE_SHORTCUT = "resolve_shortcut";  // gpu_atalho_resolve
     static final String ASYNC_SHADERS = "async_shaders";      // async_shader_compilation (emulated)
     static final String LAZY_COMPOSITE = "lazy_composite";    // nfsmw_nativo_compuesta_perezosa (native)
+    static final String DYNAMIC_STATE = "dynamic_state";      // nfsmw_nativo_estado_dinamico{,3} (native EDS1-3)
     static final String STEP_PACING = "step_pacing";          // fh2_ritmo_passos: one game step per frame, on
     static final String DRIVER = "driver";                    // imported driver name, "" = system; not loaded yet
     static final String TURBO = "turbo";                      // not applied yet
@@ -126,7 +134,12 @@ final class GameOptions {
     static final String GAME_LANGUAGE = "game_language";  // a GameLanguage code: "en-US", "pt-BR"...
     static final String APP_LANGUAGE = "app_language";    // "" (the system's), "pt", "en" or "es" (AppLanguage)
     // Game files
-    static final String GAME_ISO = "game_iso";            // path of the disc image read in place; "" = the folder
+    static final String GAME_ISO = "game_iso";            // path of the disc image read in place; "" = folder
+    static final String GAME_FOLDER = "game_folder";      // path of extracted game folder read in place; "" = auto/legacy
+    static final String ROMS_ROOT = "roms_root";          // picked ROMs/console root for in-place auto-discovery
+    static final String SHADER_PATH = "shader_path";      // explicit fh2_shaders.nfsp file or folder; "" = auto-find
+    static final String SAVES_PATH = "saves_path";        // custom saves/user data root; "" = internal default
+    static final String APP_DATA_PATH = "app_data_path";  // custom cache/logs/backups root; "" = defaults
     // Home screen
     static final String GAMERTAG = "gamertag";  // user_gamertag: the name the game shows (cleanGamertag)
     static final String HOME_VIDEO_SOUND = "home_video_sound";  // the home screen video with sound, off by default
@@ -145,6 +158,8 @@ final class GameOptions {
     static String defaultOf(String key) {
         switch (key) {
             case RESOLUTION: return RES_NATIVE;
+            case OVERLAY_MODE: return OVERLAY_OFF;
+            case FRAME_GEN_MULTIPLIER: return "2";
             case RENDERER: return "native";
             case PRESENT_MODE: return "fifo";
             case HDR_PAPER_WHITE: return "200";  // Pinyon Shift's default
@@ -177,6 +192,11 @@ final class GameOptions {
             case VIBRATION_MODE: return "both";
             case GAME_LANGUAGE: return systemGameLanguage();
             case GAME_ISO: return "";
+            case GAME_FOLDER: return "";
+            case ROMS_ROOT: return "";
+            case SHADER_PATH: return "";
+            case SAVES_PATH: return "";
+            case APP_DATA_PATH: return "";
             case GAMERTAG: return "Player";
             case APP_LANGUAGE: return "";  // the system's: Android picks from the phone's languages
             default: throw new IllegalArgumentException(key);
@@ -197,6 +217,55 @@ final class GameOptions {
 
     static void set(Context context, String key, String value) {
         prefs(context).edit().putString(key, value).apply();
+    }
+
+    /** Synchronous write for cross-process (:game <-> launcher) updates. */
+    static void setCommit(Context context, String key, String value) {
+        prefs(context).edit().putString(key, value).commit();
+    }
+
+    static void flagCommit(Context context, String key, boolean value) {
+        prefs(context).edit().putBoolean(key, value).commit();
+    }
+
+    /**
+     * Unified overlay mode ("off", "fps", "graph", "perf"), migrating once from legacy
+     * SHOW_FPS / SHOW_USAGE booleans when OVERLAY_MODE has not been stored yet.
+     */
+    static String overlayMode(Context context) {
+        SharedPreferences p = prefs(context);
+        if (!p.contains(OVERLAY_MODE)) {
+            boolean legacyUsage = p.getBoolean(SHOW_USAGE, false);
+            boolean legacyFps = p.getBoolean(SHOW_FPS, false);
+            String migrated = legacyUsage ? OVERLAY_PERF : legacyFps ? OVERLAY_FPS : OVERLAY_OFF;
+            p.edit().putString(OVERLAY_MODE, migrated).apply();
+            return migrated;
+        }
+        String mode = p.getString(OVERLAY_MODE, OVERLAY_OFF);
+        if (OVERLAY_FPS.equals(mode) || OVERLAY_GRAPH.equals(mode) || OVERLAY_PERF.equals(mode)) {
+            return mode;
+        }
+        return OVERLAY_OFF;
+    }
+
+    static void setOverlayMode(Context context, String mode, boolean commit) {
+        String valid = (OVERLAY_FPS.equals(mode) || OVERLAY_GRAPH.equals(mode) || OVERLAY_PERF.equals(mode))
+                ? mode : OVERLAY_OFF;
+        SharedPreferences.Editor ed = prefs(context).edit()
+                .putString(OVERLAY_MODE, valid)
+                .putBoolean(SHOW_FPS, !OVERLAY_OFF.equals(valid))
+                .putBoolean(SHOW_USAGE, OVERLAY_PERF.equals(valid));
+        if (commit) ed.commit();
+        else ed.apply();
+    }
+
+    static int frameGenMultiplier(Context context) {
+        try {
+            int m = Integer.parseInt(get(context, FRAME_GEN_MULTIPLIER).trim());
+            return Math.max(2, Math.min(4, m));
+        } catch (NumberFormatException e) {
+            return 2;
+        }
     }
 
     static final int GAMERTAG_MAX = 15;
@@ -221,6 +290,13 @@ final class GameOptions {
     }
 
     static boolean flag(Context context, String key) {
+        if (DYNAMIC_STATE.equals(key)) {
+            boolean autoOn = GpuDrivers.isAdreno7xx(context);
+            return prefs(context).getBoolean(key, autoOn);
+        }
+        if (USE_SECOND_SCREEN.equals(key)) {
+            return prefs(context).getBoolean(key, true);
+        }
         boolean byDefault = PIN_THREADS.equals(key) || PERFORMANCE_HINTS.equals(key) || ONE_PASS.equals(key) ||
                 ADAPTIVE_VBLANK.equals(key) || RESOLVE_SHORTCUT.equals(key) || VERTEX_CACHE.equals(key) ||
                 INDEX_CACHE.equals(key) || VERTEX_NO_WAIT.equals(key) || EXACT_TARGETS.equals(key) ||
@@ -233,7 +309,7 @@ final class GameOptions {
     // hidden ones too, but the imported GPU driver.
     private static final String[] RESTORABLE = {RENDERER, RENDER_SCALE, FPS, ANTI_ALIASING, MSAA_SAMPLES, FXAA_QUALITY,
             SCALING, SHARPNESS, FSR_MODE, ANISOTROPIC, SHADOWS, SHADOW_DISTANCE, CAR_REFLECTIONS, SHADOW_MAP_SCALE,
-            WORLD_GRASS, WORLD_OBJECTS, WORLD_REFLECTIONS, WORLD_SHADOWS, WORLD_CROWD, FOLIAGE_COVERAGE, ONE_PASS, RESOLVE_SHORTCUT, ASYNC_SHADERS, LAZY_COMPOSITE, STEP_PACING, PIN_THREADS, JOGO_RAPIDO, PRESENT_THREAD, FRAME_GEN, PERFORMANCE_HINTS,
+            WORLD_GRASS, WORLD_OBJECTS, WORLD_REFLECTIONS, WORLD_SHADOWS, WORLD_CROWD, FOLIAGE_COVERAGE, ONE_PASS, RESOLVE_SHORTCUT, ASYNC_SHADERS, LAZY_COMPOSITE, DYNAMIC_STATE, STEP_PACING, PIN_THREADS, JOGO_RAPIDO, PRESENT_THREAD, FRAME_GEN, FRAME_GEN_MULTIPLIER, PERFORMANCE_HINTS,
             VERTEX_CACHE, INDEX_CACHE, VERTEX_NO_WAIT, EXACT_TARGETS, REFLECTION_MIPS, TIGHT_AREA, REFLECTION_STAGGER, TURBO};
 
     /** The Graphics and Performance options back to their defaults (defaultOf, flag): the stored values go. */
@@ -597,11 +673,14 @@ final class GameOptions {
             // they are left out of the shadow map, as NFSMW does for speed (scene pass ~3.9 to ~2 ms of GPU on the PC).
             args.add("--nfsmw_sombras_sin_vegetacion=" + (worldFactor(context, WORLD_SHADOWS) < 1f));
             args.add("--nfsmw_nativo_compuesta_perezosa=" + flag(context, LAZY_COMPOSITE));
+            boolean edsOn = flag(context, DYNAMIC_STATE);
+            args.add("--nfsmw_nativo_estado_dinamico=" + edsOn);
+            args.add("--nfsmw_nativo_estado_dinamico3=" + edsOn);
             // Off by default: each GPU timestamp makes a phone's GPU wait for the work in flight.
             args.add("--fh2_nativo_medir_gpu=" + flag(context, GPU_MEASUREMENTS));
             // The overlay's GPU % from two timestamps per submission, only where no kernel file has it (Mali on
             // MediaTek with Android 16): the timestamps cost a little GPU time.
-            args.add("--fh2_nativo_medir_gpu_uso=" + (flag(context, SHOW_USAGE) && !UsageMonitor.kernelGpuReadable()));
+            args.add("--fh2_nativo_medir_gpu_uso=" + (OVERLAY_PERF.equals(overlayMode(context)) && !UsageMonitor.kernelGpuReadable()));
             args.add("--fh2_nativo_cache_vertices=" + flag(context, VERTEX_CACHE));
             args.add("--fh2_nativo_cache_indices=" + flag(context, INDEX_CACHE));
             args.add("--fh2_nativo_vertices_sin_espera=" + flag(context, VERTEX_NO_WAIT));
@@ -661,6 +740,7 @@ final class GameOptions {
         // A frame in the middle of every two (sdk/src/ui/vulkan/vulkan_presenter_frame_gen.cpp); it starts the
         // presenter's own thread by itself. GameActivity asks the panel for twice the FPS limit. Read at start.
         args.add("--present_frame_gen=" + flag(context, FRAME_GEN));
+        args.add("--present_frame_gen_multiplier=" + frameGenMultiplier(context));
         // The view gives the aspect ratio (16:9 or stretched, GameActivity.layoutSurface) and the presenter
         // fills the whole buffer. The scaling effect (bilinear, CAS sharpening or FSR 1.0) needs
         // REX_HAS_FIDELITYFX_SDK on Android (sdk/src/ui/CMakeLists.txt).

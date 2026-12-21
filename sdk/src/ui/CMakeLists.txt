@@ -170,6 +170,13 @@ if(REXGLUE_USE_VULKAN)
         GPUOpen::VulkanMemoryAllocator
         spirv-tools-headers
     )
+    if(EXISTS "${REXGLUE_ROOT}/thirdparty/zerofg/CMakeLists.txt")
+        set(ZEROFG_VULKAN_HEADERS_DIR "${REXGLUE_ROOT}/thirdparty/vulkan-headers/include" CACHE PATH "" FORCE)
+        set(ZEROFG_PREBUILT_SHADERS "ON" CACHE STRING "" FORCE)
+        add_subdirectory("${REXGLUE_ROOT}/thirdparty/zerofg" "${CMAKE_CURRENT_BINARY_DIR}/zerofg")
+        target_link_libraries(rexui PUBLIC zerofg::zerofg)
+        target_compile_definitions(rexui PRIVATE REX_HAS_ZEROFG=1)
+    endif()
 endif()
 
 # Platform-specific dependencies

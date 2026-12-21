@@ -2462,6 +2462,7 @@ struct Textura {
   // consecutive rechecks have been accepted on it alone (nfsmw_nativo_huellas_muestreo).
   uint64_t huella_muestra = 0;
   bool muestra_valida = false;
+  bool sin_muestreo = false;  // per-texture exclusion if a sample ever missed a change
   uint8_t muestras_seguidas = 0;
   bool subir = false;
   std::vector<uint8_t> datos;  // levels already laid out for the host: level after level and, in each, layer after layer
@@ -4562,7 +4563,10 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     if (vertices_base_cero_ && entrada->enlaces.size() == 1) {
       const VkDeviceSize zancada = entrada->enlaces[0].zancada;
       if (offsets_vertices[0] % zancada == 0) {
-        base_cero = ComprobarBaseCero(offsets_vertices[0], zancada, origenes[0].bytes, vmin, primer_vertice);
+        const VkDeviceSize tamano_bufer =
+            enlace_en_cache_[0] ? cache_tamano_real_ : std::min(kTamanoSubida, subida_tamano_real_);
+        base_cero = ComprobarBaseCero(offsets_vertices[0], zancada, origenes[0].bytes, vmin,
+                                      tamano_bufer, enlace_en_cache_[0], primer_vertice);
       } else {
         ++base_cero_desalineados_;
       }
@@ -5412,24 +5416,34 @@ class DibujosVulkanImpl final : public DibujosVulkan {
    * for the session.
    */
   bool ComprobarBaseCero(VkDeviceSize offset, VkDeviceSize zancada, uint64_t bytes, uint32_t vmin,
-                         uint32_t& primer_vertice) {
+                         VkDeviceSize tamano_bufer, bool en_cache, uint32_t& primer_vertice) {
     const VkDeviceSize primero = offset / zancada;
     if (primero > VkDeviceSize(INT32_MAX)) {
-      return false;  // does not fit in firstVertex/vertexOffset (cannot happen with a 64 MB buffer)
+      return false;  // does not fit in firstVertex/vertexOffset
     }
     const uint64_t n = ++base_cero_comprobados_;
     if (n <= kBaseCeroAComprobar || (n & 4095) == 0) {
       const int64_t desplazamiento = int64_t(primero) - int64_t(vmin);  // the vertexOffset of indexed draws
-      const bool bien = primero * zancada == offset &&
-                        (desplazamiento + int64_t(vmin)) * int64_t(zancada) == int64_t(offset) &&
-                        desplazamiento >= int64_t(INT32_MIN) && desplazamiento <= int64_t(INT32_MAX) &&
-                        offset + bytes <= kTamanoSubida && offset + bytes <= subida_tamano_real_;
-      if (!bien) {
+      const bool matematica_bien = primero * zancada == offset &&
+                                   (desplazamiento + int64_t(vmin)) * int64_t(zancada) == int64_t(offset) &&
+                                   desplazamiento >= int64_t(INT32_MIN) && desplazamiento <= int64_t(INT32_MAX);
+      const bool limite_bien = offset + bytes <= tamano_bufer;
+      if (!matematica_bien) {
         vertices_base_cero_apagado_ = true;
         vertices_base_cero_ = false;
-        REXLOG_ERROR("[nativo] C6 vertices base cero: DIFERENCIA (offset {} zancada {} bytes {} vmin {} primero {}): "
-                     "este dibujo y los demas de la sesion enlazan como siempre",
-                     offset, zancada, bytes, vmin, primero);
+        REXLOG_ERROR("[nativo] C6 vertices base cero: DIFERENCIA matematica (offset {} zancada {} bytes {} vmin {} "
+                     "primero {} cache {}): este dibujo y los demas de la sesion enlazan como siempre",
+                     offset, zancada, bytes, vmin, primero, en_cache ? 1 : 0);
+        return false;
+      }
+      if (!limite_bien) {
+        static uint32_t avisos_limite = 0;
+        if (avisos_limite < 16) {
+          ++avisos_limite;
+          REXLOG_WARN("[nativo] C6 vertices base cero: limite excedido en este dibujo (offset {} bytes {} > {} cache "
+                      "{}); enlaza normal solo este dibujo",
+                      offset, bytes, tamano_bufer, en_cache ? 1 : 0);
+        }
         return false;
       }
       if (n == kBaseCeroAComprobar) {
@@ -7508,12 +7522,21 @@ class DibujosVulkanImpl final : public DibujosVulkan {
   // where.
   bool AplazarCopia(Textura& textura, VkDeviceSize offset, VkCommandBuffer subida) {
     const size_t indice = size_t(textura.en_vuelo) - 1;
-    if (indice >= en_vuelo_.size() || en_vuelo_[indice].textura != &textura || en_vuelo_[indice].copia) {
+    if (indice >= en_vuelo_.size() || en_vuelo_[indice].textura != &textura) {
       ApagarEnlaces(fmt::format("DIFERENCIA: indice de textura en vuelo incoherente ({} de {})", indice,
                                 en_vuelo_.size()));
       return false;
     }
     TexturaEnVuelo& vuelo = en_vuelo_[indice];
+    if (vuelo.copia) {
+      // Same texture re-uploaded before RecogerEnlaces: overwrite with the newest copy if it lives in the same
+      // upload buffer & epoch; otherwise let the caller flush in-flight binds cleanly.
+      if (vuelo.copia_comandos == subida && vuelo.copia_epoca == epoca_subida_) {
+        vuelo.copia_offset = offset;
+        return true;
+      }
+      return false;
+    }
     vuelo.copia = true;
     vuelo.copia_offset = offset;
     vuelo.copia_epoca = epoca_subida_;
@@ -11056,8 +11079,8 @@ class DibujosVulkanImpl final : public DibujosVulkan {
         }
         const uint64_t bytes_completa = extension + extension_mips;
         const uint64_t bytes_de_muestra = BytesMuestra(extension) + BytesMuestra(extension_mips);
-        const bool con_muestra = muestreo_huellas_ > 0 && textura.imagen.preparada && textura.intervalo >= 4 &&
-                                 bytes_de_muestra * 2 <= bytes_completa;
+        const bool con_muestra = muestreo_huellas_ > 0 && !textura.sin_muestreo && textura.imagen.preparada &&
+                                 textura.intervalo >= 4 && bytes_de_muestra * 2 <= bytes_completa;
         const bool muestra_util = con_muestra && textura.intervalo >= 8 && textura.muestra_valida;
         const bool solo_muestra = muestra_util && muestras_comprobadas_ >= kMuestrasAComprobar &&
                                   textura.muestras_seguidas + 1u < uint32_t(muestreo_huellas_);
@@ -11191,12 +11214,18 @@ class DibujosVulkanImpl final : public DibujosVulkan {
           ++muestras_comprobadas_;
           ++muestras_con_las_dos_;
           if (muestra_igual && !completa_igual) {
-            REXLOG_ERROR("[nativo] C3: la MUESTRA de la textura {:08X} {}x{} formato {} ({} KB de base y {} KB de "
-                         "mips) no ha visto un cambio que la huella completa si. Se APAGA el muestreo de huellas "
-                         "(tras {} recomprobaciones con las dos).",
-                         uint32_t(inicio_crudo), ancho, alto, formato, extension >> 10, extension_mips >> 10,
-                         muestras_comprobadas_);
-            muestreo_huellas_ = 0;
+            // Degrade only this texture to full XXH3 hashing instead of turning off sampling globally.
+            textura.sin_muestreo = true;
+            textura.muestra_valida = false;
+            textura.muestras_seguidas = 0;
+            ++muestras_excluidas_;
+            if (muestras_excluidas_ <= 16 || (muestras_excluidas_ % 64) == 0) {
+              REXLOG_WARN("[nativo] C3: la MUESTRA de la textura {:08X} {}x{} formato {} ({} KB base, {} KB mips) no "
+                          "vio un cambio; esta textura usa huella completa de ahora en adelante ({} excluidas, sigue "
+                          "activo el muestreo para el resto).",
+                          uint32_t(inicio_crudo), ancho, alto, formato, extension >> 10, extension_mips >> 10,
+                          muestras_excluidas_);
+            }
           } else if (muestras_comprobadas_ == kMuestrasAComprobar) {
             REXLOG_INFO("[nativo] C3: muestreo de huellas: {} recomprobaciones con las dos huellas, ningun "
                         "desacuerdo. Sigue el muestreo, con 1 de cada {} completa.",
@@ -11560,10 +11589,10 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     if (informe_muestreo_ != std::chrono::steady_clock::time_point{}) {
       NFSMW_INFORME_ANILLO("[nativo] C3 muestreo de huellas: {} recomprobaciones resueltas con la muestra ({:.1f} MB leidos y "
                   "{:.1f} MB sin leer), {} con la muestra cambiada y {} con las dos huellas desde la linea anterior; "
-                  "{} con las dos desde el principio",
+                  "{} con las dos desde el principio, {} excluidas",
                   muestras_aciertos_, double(bytes_muestra_) / 1048576.0,
                   double(bytes_ahorrados_muestra_) / 1048576.0, muestras_distintas_, muestras_con_las_dos_,
-                  muestras_comprobadas_);
+                  muestras_comprobadas_, muestras_excluidas_);
     }
     informe_muestreo_ = ahora;
     muestras_aciertos_ = 0;
@@ -15156,6 +15185,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
   uint64_t muestras_con_las_dos_ = 0;  // the same, since the last report line
   uint64_t muestras_aciertos_ = 0;     // decided on the sample alone
   uint64_t muestras_distintas_ = 0;    // the sample changed and the full path followed
+  uint64_t muestras_excluidas_ = 0;    // textures permanently moved to full hashing after a miss
   uint64_t bytes_muestra_ = 0;
   uint64_t bytes_ahorrados_muestra_ = 0;
   std::chrono::steady_clock::time_point informe_muestreo_{};

@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
@@ -23,6 +24,7 @@ import android.text.Spanned;
 import android.text.style.StyleSpan;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.TextureView;
 import android.view.View;
@@ -71,6 +73,10 @@ public final class MainActivity extends AppCompatActivity {
     private static final int REQUEST_DRIVER_ZIP = 45;
     private static final int REQUEST_GPU_PROBE = 46;
     private static final int REQUEST_ISO = 47;
+    private static final int REQUEST_SHADER_PICK = 48;
+    private static final int REQUEST_SAVES_FOLDER = 49;
+    private static final int REQUEST_APPDATA_FOLDER = 50;
+    private static final int REQUEST_LEGACY_BACKUP = 51;
     private static final String TREE_URI = "tree_uri";
     // Relative to the internal storage root (the "jogos" folder holds the user's games).
     static final String GAME_FOLDER_NAME = "jogos/ForzaHorizon2";
@@ -104,6 +110,7 @@ public final class MainActivity extends AppCompatActivity {
         setContentView(buildScreen(state == null ? HOME : state.getInt(STATE_PAGE, HOME)));
         prepareGameFolder();
         startBenchIfAsked(getIntent());
+        maybePromptLegacyImport();
     }
 
     @Override
@@ -119,7 +126,7 @@ public final class MainActivity extends AppCompatActivity {
     // name (the cvar parser rejects an option given twice).
     // The save import list: exports first, then the automatic backups, newest first.
     private void chooseSaveToImport() {
-        List<File> saves = SaveTransfer.importable();
+        List<File> saves = SaveTransfer.importable(this);
         if (saves.isEmpty()) {
             toast(tr(R.string.no_save_to_import_in_jogos) + GAME_FOLDER_NAME +
                     tr(R.string.saves_exportados_or_saves));
@@ -128,7 +135,7 @@ public final class MainActivity extends AppCompatActivity {
         String[] names = new String[saves.size()];
         for (int i = 0; i < names.length; i++) {
             File f = saves.get(i);
-            names[i] = f.getName() + (f.getParentFile().equals(SaveTransfer.exportsFolder()) ? tr(R.string.export)
+            names[i] = f.getName() + (f.getParentFile().equals(SaveTransfer.exportsFolder(this)) ? tr(R.string.export)
                                                                                                : " · backup");
         }
         new android.app.AlertDialog.Builder(this)
@@ -151,8 +158,81 @@ public final class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void maybePromptLegacyImport() {
+        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        if (prefs.getBoolean("legacy_prompt_shown", false)) return;
+        boolean hasGame = isValidGameFolder(resolvedGameRoot(this)) || GameIso.chosen(this) != null;
+        boolean hasSave = SaveTransfer.hasSave(AppPaths.userRoot(this));
+        if (hasGame && hasSave) {
+            prefs.edit().putBoolean("legacy_prompt_shown", true).apply();
+            return;
+        }
+        if (!hasStorageAccess()) return;
+        LegacyImporter.Detected d = LegacyImporter.scan(this, null, false);
+        if (d.gamePath == null && d.saveFolder == null && d.shaderFile == null && d.logsFolder == null) {
+            return;
+        }
+        prefs.edit().putBoolean("legacy_prompt_shown", true).apply();
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Import from FH2 Recompiled?")
+                .setMessage("Existing FH2 Recompiled files were detected on shared storage. Would you like to import them into Thor Edition? Original files will never be deleted.")
+                .setPositiveButton("Review & Import", (dialog, which) -> openLegacyImporter(null))
+                .setNegativeButton("Not Now", null)
+                .show();
+    }
+
+    private void openLegacyImporter(File manualFolder) {
+        withStorageAccess(() -> LegacyImporter.showDialog(this, manualFolder, false, new LegacyImporter.Callback() {
+            @Override
+            public void onComplete(String summary) {
+                toast(summary);
+                showGameFolder(null);
+                if (ui != null) {
+                    rebuildPage(GAME);
+                    rebuildPage(GRAPHICS);
+                }
+            }
+
+            @Override
+            public void onPickBackupFolder() {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(intent, REQUEST_LEGACY_BACKUP);
+            }
+        }));
+    }
+
     private void startBenchIfAsked(Intent intent) {
         if (intent == null) return;
+        // Sync quick-menu edits returned from the isolated :game process.
+        boolean synced = false;
+        String syncOverlay = intent.getStringExtra("fh2.sync_overlay");
+        if (syncOverlay != null) {
+            intent.removeExtra("fh2.sync_overlay");
+            GameOptions.setOverlayMode(this, syncOverlay, true);
+            synced = true;
+        }
+        if (intent.hasExtra("fh2.sync_fg")) {
+            boolean fg = intent.getBooleanExtra("fh2.sync_fg", false);
+            intent.removeExtra("fh2.sync_fg");
+            GameOptions.flagCommit(this, GameOptions.FRAME_GEN, fg);
+            synced = true;
+        }
+        if (intent.hasExtra("fh2.sync_fg_mult")) {
+            int mult = intent.getIntExtra("fh2.sync_fg_mult", 2);
+            intent.removeExtra("fh2.sync_fg_mult");
+            GameOptions.setCommit(this, GameOptions.FRAME_GEN_MULTIPLIER, String.valueOf(mult));
+            synced = true;
+        }
+        if (synced && ui != null) {
+            rebuildPage(DISPLAY);
+            rebuildPage(GRAPHICS);
+        }
+        if (intent.getBooleanExtra("fh2.restart_game", false)) {
+            intent.removeExtra("fh2.restart_game");
+            mainHandler.postDelayed(() -> startActivity(new Intent(this, GameActivity.class)), 200);
+            return;
+        }
         // From adb: --es fh2.importar_save <folder> (SaveTransfer.resolve), before the bench if both are given.
         String save = intent.getStringExtra("fh2.importar_save");
         if (save != null) {
@@ -300,7 +380,7 @@ public final class MainActivity extends AppCompatActivity {
         brand.addView(logo, new LinearLayout.LayoutParams(dp(42), dp(42)));
         LinearLayout names = ui.column();
         names.setPadding(dp(12), 0, 0, 0);
-        SpannableStringBuilder title = new SpannableStringBuilder("FH2 RECOMPILED");
+        SpannableStringBuilder title = new SpannableStringBuilder("FH2 THOR");
         title.setSpan(new android.text.style.ForegroundColorSpan(Menu.ACCENT_TEXT), 4, title.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         TextView titleView = ui.text("", 16, Menu.PRIMARY, true);
@@ -892,12 +972,16 @@ public final class MainActivity extends AppCompatActivity {
         shadersFound = null;
         fsrModeRefreshers.clear();
         if (nativeRenderer) {
-            boolean library = shaderLibrary(this).isFile();
+            GameFolderDiscovery.ShaderResolution shaderRes =
+                    GameFolderDiscovery.resolveShaderLibrary(this, GameIso.gameDataRoot(this), gameRoot());
+            boolean library = shaderRes.found;
             shadersFound = library;
+            String shaderState = library ? (shaderRes.custom ? "Found (Custom)" : "Found (Auto)") : tr(R.string.missing_2);
+            String shaderDesc = shaderRes.file != null ? shaderRes.file.getAbsolutePath()
+                    : tr(R.string.fh2_shaders_nfsp_next_to_the, GAME_FOLDER_NAME);
             rendererOptions.addView(ui.header(tr(R.string.requirement)));
             rendererOptions.addView(ui.group(ui.statusRow(tr(R.string.shader_library),
-                    tr(R.string.fh2_shaders_nfsp_next_to_the, GAME_FOLDER_NAME),
-                    library, library ? tr(R.string.found) : tr(R.string.missing_2))));
+                    shaderDesc, library, shaderState)));
 
             rendererOptions.addView(ui.header(tr(R.string.native_image)));
             SegmentedControl aa = antiAliasingControl(null);
@@ -918,11 +1002,15 @@ public final class MainActivity extends AppCompatActivity {
                     // B19: in 3 tiles the native renderer only shows the bottom one (black and grey bands above).
                     tr(R.string.turned_off_it_breaks_the_game));
             onePass.setVisibility(View.GONE);  // off breaks the native renderer: kept on, out of the player's way
-            LinearLayout performance = ui.group(fpsLimitRow(), frameGenRow(), onePass,
+            LinearLayout performance = ui.group(fpsLimitRow(), frameGenRow(), frameGenMultiplierRow(), onePass,
                     ui.toggleRow(tr(R.string.deferred_scene_copy),
                             tr(R.string.experimental_the_copy_of_the_finished),
                             GameOptions.flag(this, GameOptions.LAZY_COMPOSITE),
                             v -> GameOptions.flag(this, GameOptions.LAZY_COMPOSITE, v)),
+                    ui.toggleRow("Dynamic state (EDS1-3)",
+                            "Auto-enabled on Adreno 7xx / Turnip: moves raster, depth, stencil and blend state to vkCmdSet* to cut unique pipelines >2.5\u00D7 and reduce per-draw CPU overhead. First launch after toggling rebuilds the pipeline cache.",
+                            GameOptions.flag(this, GameOptions.DYNAMIC_STATE),
+                            v -> GameOptions.flag(this, GameOptions.DYNAMIC_STATE, v)),
                     ui.toggleRow(tr(R.string.step_pacing),
                             tr(R.string.step_pacing_description),
                             GameOptions.flag(this, GameOptions.STEP_PACING),
@@ -961,6 +1049,7 @@ public final class MainActivity extends AppCompatActivity {
             rendererOptions.addView(ui.group(
                     fpsLimitRow(),
                     frameGenRow(),
+                    frameGenMultiplierRow(),
                     onePassRow(tr(R.string.the_game_draws_the_scene_in)),
                     ui.toggleRow(tr(R.string.direct_copies_to_textures),
                             tr(R.string.experimental_when_the_game_copies_an),
@@ -989,15 +1078,10 @@ public final class MainActivity extends AppCompatActivity {
         rendererOptions.addView(ui.footer(tr(R.string.they_are_stored_but_the_game)));
     }
 
-    // The native renderer's translated shaders (nfsmw_nativo_sistema.cpp also looks next to the executable).
-    // With the game read from an ISO: next to the ISO, else in the game folder (fh2_nativo_biblioteca_dir).
+    // The native renderer's translated shaders (honors GameOptions.SHADER_PATH override first, then auto-find).
     static File shaderLibrary(android.content.Context context) {
-        File iso = GameIso.chosen(context);
-        if (iso != null) {
-            File junto = new File(iso.getParentFile(), "fh2_shaders.nfsp");
-            if (junto.isFile()) return junto;
-        }
-        return new File(gameRoot(), "fh2_shaders.nfsp");
+        File dataRoot = GameIso.gameDataRoot(context);
+        return GameFolderDiscovery.shaderLibraryFor(context, dataRoot, gameRoot());
     }
 
     // The game's FPS limit, through the emulated vblank rate (GameOptions.vblankRate). Both renderers.
@@ -1006,6 +1090,15 @@ public final class MainActivity extends AppCompatActivity {
                 tr(R.string.the_game_s_cap_30_is),
                 new String[] {"30", "60", "90", "120", tr(R.string.free)},
                 new String[] {"30", "60", "90", "120", "0"});
+    }
+
+    // ZeroFG 1.3 MFG multiplier selector (2x / 3x / 4x). Default 2x.
+    private LinearLayout frameGenMultiplierRow() {
+        return ui.choiceRow(GameOptions.FRAME_GEN_MULTIPLIER,
+                "Frame Gen Multiplier",
+                "ZeroFG 1.3 multi-frame generation (2\u00D7 = 60 Hz, 3\u00D7 = 90 Hz, 4\u00D7 = 120 Hz at 30 FPS on Thor Pro). Reuses per-pair optical flow.",
+                new String[] {"2\u00D7", "3\u00D7", "4\u00D7"},
+                new String[] {"2", "3", "4"});
     }
 
     // present_frame_gen: a frame in the middle of every two the game makes. Both renderers (it works on the images).
@@ -1287,14 +1380,30 @@ public final class MainActivity extends AppCompatActivity {
                                         "1500"},
                                 GameOptions.HDR_PEAKS)) : null,
                 ui.header(tr(R.string.overlay)),
-                ui.group(ui.toggleRow(tr(R.string.show_fps),
-                                tr(R.string.a_counter_in_the_corner_frames),
-                                GameOptions.flag(this, GameOptions.SHOW_FPS),
-                                v -> GameOptions.flag(this, GameOptions.SHOW_FPS, v)),
-                        ui.toggleRow(tr(R.string.show_gpu_cpu_and_ram_use),
-                                tr(R.string.under_the_fps_gpu_load_the),
-                                GameOptions.flag(this, GameOptions.SHOW_USAGE),
-                                v -> GameOptions.flag(this, GameOptions.SHOW_USAGE, v))));
+                ui.group(overlayModeRow(),
+                        secondScreenRow()));
+    }
+
+    private LinearLayout overlayModeRow() {
+        String[] labels = {"Off", "FPS", "FPS & Graph", "Performance"};
+        String[] values = {GameOptions.OVERLAY_OFF, GameOptions.OVERLAY_FPS,
+                GameOptions.OVERLAY_GRAPH, GameOptions.OVERLAY_PERF};
+        SegmentedControl control = new SegmentedControl(this, labels);
+        control.choose(java.util.Arrays.asList(values).indexOf(GameOptions.overlayMode(this)), false);
+        control.setOnChoice(index -> GameOptions.setOverlayMode(this, values[index], true));
+        return ui.stackedRow("In-game Overlay",
+                "Live-switchable via the Back quick menu. Performance shows FPS, Frametime, GPU %, CPU %, RAM, and Power Draw (W).",
+                control);
+    }
+
+    private LinearLayout secondScreenRow() {
+        Display secondary = SecondScreenPresentation.findSecondaryDisplay(this);
+        if (secondary == null) return null;
+        return ui.toggleRow("Use Second Screen",
+                "Shows telemetry and quick menu on the AYN Thor bottom panel (" + secondary.getName()
+                        + "), keeping the top game screen 100% unobstructed.",
+                GameOptions.flag(this, GameOptions.USE_SECOND_SCREEN),
+                v -> GameOptions.flagCommit(this, GameOptions.USE_SECOND_SCREEN, v));
     }
 
     // Display resolution: 480p and 720p only when the screen is bigger than them, plus the native one.
@@ -1322,15 +1431,17 @@ public final class MainActivity extends AppCompatActivity {
 
     private ScrollView performancePage() {
         boolean adreno = GpuDrivers.isAdreno(this);
+        String driverRec = GpuDrivers.recommendation(this);
+        String driverFooter = driverRec != null ? driverRec
+                : adreno ? tr(R.string.import_an_android_driver_s_zip)
+                         : tr(R.string.turnip_and_qualcomm_drivers_are_for);
         return pageScroll(ui.pageTitle(pageName(PERFORMANCE),
                         tr(R.string.the_processor_and_the_gpu_driver)),
                 ui.header(tr(R.string.processor)),
                 ui.group(processorRows()),
                 ui.header(tr(R.string.gpu_driver)),
                 driverGroup(),
-                ui.footer(adreno
-                        ? tr(R.string.import_an_android_driver_s_zip)
-                        : tr(R.string.turnip_and_qualcomm_drivers_are_for)),
+                ui.footer(driverFooter),
                 ui.header(tr(R.string.vulkan_test)),
                 probeGroup(),
                 ui.footer(tr(R.string.opens_the_driver_the_way_the)),
@@ -1557,8 +1668,15 @@ public final class MainActivity extends AppCompatActivity {
         JSONObject probe = GpuDrivers.lastProbe(this, name);
         boolean passed = probe != null && probePassed(probe);
         if (choose && passed) {
+            String previous = GameOptions.get(this, GameOptions.DRIVER);
             GameOptions.set(this, GameOptions.DRIVER, name);
-            toast(tr(R.string.driver_chosen) + driverTitle(name));
+            if (!name.equals(previous)) {
+                int cleared = GpuDrivers.clearDriverCaches(this);
+                toast(tr(R.string.driver_chosen) + driverTitle(name)
+                        + (cleared > 0 ? " (cleared " + cleared + " cached files)" : ""));
+            } else {
+                toast(tr(R.string.driver_chosen) + driverTitle(name));
+            }
         } else if (choose) {
             String reason = probe == null ? "" : probe.optBoolean("driverNotLoaded") ? notLoaded()
                     : probe.optString("probeError", "");
@@ -1569,7 +1687,9 @@ public final class MainActivity extends AppCompatActivity {
                     .setMessage(driverTitle(name) + (reason.isEmpty() ? "" : "\n\n" + reason) + "\n\n" +
                             tr(R.string.the_game_may_not_start_with))
                     .setPositiveButton(tr(R.string.use_it_anyway), (d, w) -> {
+                        String previous = GameOptions.get(this, GameOptions.DRIVER);
                         GameOptions.set(this, GameOptions.DRIVER, name);
+                        if (!name.equals(previous)) GpuDrivers.clearDriverCaches(this);
                         rebuildPage(PERFORMANCE);
                     })
                     .setNegativeButton(tr(R.string.cancel), null)
@@ -1903,14 +2023,79 @@ public final class MainActivity extends AppCompatActivity {
         LinearLayout importSave = ui.actionRow(tr(R.string.import_a_save),
                 tr(R.string.from_an_export_or_an_automatic),
                 false, v -> withStorageAccess(this::chooseSaveToImport));
+        LinearLayout importLegacy = ui.actionRow("Import from FH2 Recompiled",
+                "Selectively import Game, Shaders, Saves, Pipeline Cache, or Logs without deleting originals.",
+                false, v -> openLegacyImporter(null));
+
+        // Shader library override
+        GameFolderDiscovery.ShaderResolution shaderRes =
+                GameFolderDiscovery.resolveShaderLibrary(this, GameIso.gameDataRoot(this), gameRoot());
+        String shaderState = shaderRes.found ? (shaderRes.custom ? "Found (Custom)" : "Found (Auto)") : "Missing";
+        LinearLayout shaderStatus = ui.statusRow("Shader Library (fh2_shaders.nfsp)",
+                shaderRes.file != null ? shaderRes.file.getAbsolutePath() : "Not resolved",
+                shaderRes.found, shaderState);
+        LinearLayout pickShader = ui.actionRow("Choose shader file/folder",
+                "Manually select fh2_shaders.nfsp (or a folder containing it).",
+                false, v -> withStorageAccess(() -> {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    startActivityForResult(intent, REQUEST_SHADER_PICK);
+                }));
+        LinearLayout resetShader = ui.actionRow("Reset shader path to auto-find",
+                "Searches next to the game folder and up to 2 parent folders.",
+                true, v -> {
+                    GameOptions.setCommit(this, GameOptions.SHADER_PATH, "");
+                    rebuildPage(GAME);
+                    rebuildPage(GRAPHICS);
+                    toast("Shader path reset to auto-find");
+                });
+        resetShader.setVisibility(GameOptions.get(this, GameOptions.SHADER_PATH).isEmpty() ? View.GONE : View.VISIBLE);
+
+        // User-defined storage locations
+        LinearLayout pickSaves = ui.actionRow("Saves Location",
+                AppPaths.describeUserRoot(this),
+                false, v -> withStorageAccess(() -> {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    startActivityForResult(intent, REQUEST_SAVES_FOLDER);
+                }));
+        LinearLayout resetSaves = ui.actionRow("Reset saves to internal default",
+                AppPaths.defaultUserRoot(this).getAbsolutePath(),
+                true, v -> AppStorageMover.moveUserRoot(this, null, (ok, msg) -> {
+                    toast(msg);
+                    if (ok) rebuildPage(GAME);
+                }));
+        resetSaves.setVisibility(AppPaths.isCustomUserRoot(this) ? View.VISIBLE : View.GONE);
+
+        LinearLayout pickAppData = ui.actionRow("App Files (Cache & Logs) Location",
+                AppPaths.describeAppDataRoot(this),
+                false, v -> withStorageAccess(() -> {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    startActivityForResult(intent, REQUEST_APPDATA_FOLDER);
+                }));
+        LinearLayout resetAppData = ui.actionRow("Reset app files to default",
+                "Internal cache + jogos/fh2-logs",
+                true, v -> AppStorageMover.moveAppDataRoot(this, null, (ok, msg) -> {
+                    toast(msg);
+                    if (ok) rebuildPage(GAME);
+                }));
+        resetAppData.setVisibility(AppPaths.isCustomAppDataRoot(this) ? View.VISIBLE : View.GONE);
+
         return pageScroll(ui.pageTitle(pageName(GAME),
                         tr(R.string.the_game_files_and_your_progress)),
                 ui.header(tr(R.string.game_folder)),
                 ui.group(status, selectIso, selectFolder, stopIso),
-ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
-                ui.header("Save"),
-                ui.group(exportSave, importSave),
-                ui.footer(tr(R.string.export_copies_your_progress_profile_and, GAME_FOLDER_NAME)));
+                ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
+                ui.header("Shaders"),
+                ui.group(shaderStatus, pickShader, resetShader),
+                ui.header("Save & Migration"),
+                ui.group(exportSave, importSave, importLegacy),
+                ui.footer(tr(R.string.export_copies_your_progress_profile_and, GAME_FOLDER_NAME)),
+                ui.header("Storage Locations"),
+                ui.group(pickSaves, resetSaves, pickAppData, resetAppData),
+                ui.footer("Note: gpu_drivers/ and gpu_hooks/ always stay in private internal app storage because Android/libadrenotools cannot dlopen() .so drivers from external storage."));
     }
 
     private ScrollView aboutPage() {
@@ -1921,14 +2106,14 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
         hero.addView(appIcon(56), new LinearLayout.LayoutParams(dp(56), dp(56)));
         LinearLayout names = ui.column();
         names.setPadding(dp(14), 0, 0, 0);
-        names.addView(ui.text("FH2 Recompiled", 19, Menu.PRIMARY, true));
-        names.addView(ui.text(tr(R.string.forza_horizon_2_for_the_xbox), 13, Menu.SECONDARY, false));
+        names.addView(ui.text("FH2 Recompiled (Thor Edition)", 19, Menu.PRIMARY, true));
+        names.addView(ui.text("Forza Horizon 2 · Xbox 360 Recomp · GPLv3 Fork", 13, Menu.SECONDARY, false));
         String version = "";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (PackageManager.NameNotFoundException ignored) {
         }
-        TextView versionText = ui.text(tr(R.string.version) + version, 12, Menu.TERTIARY, false);
+        TextView versionText = ui.text(tr(R.string.version) + version + "  (upstream 0.4.5.1 · ff06249)", 12, Menu.TERTIARY, false);
         versionText.setPadding(0, dp(4), 0, 0);
         names.addView(versionText);
         hero.addView(names, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -1961,7 +2146,8 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
                     } catch (ActivityNotFoundException e) {
                         Toast.makeText(this, PROJECT_URL, Toast.LENGTH_LONG).show();
                     }
-                })));
+                })),
+                ui.footer("FH2 Recompiled (Thor Edition) 0.4.5.1-thor.1 — GPLv3 fork anchored to upstream 0.4.5.1 (ff06249). Fork changes: ZeroFG 1.3 MFG (2×/3×/4×), isolated :game process with Back quick menu, live frametime graph & performance overlay, AYN Thor second screen support, Adreno 7xx EDS1–3 auto-default, custom storage & shader paths, and LegacyImporter."));
     }
 
     private static String reportLabel() {
@@ -2011,12 +2197,24 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
         Diagnostics.recordLaunch(this);
         worker.execute(() -> {
             // The edition check reads default.xex from the folder; an ISO is mounted as it is (not checked).
-            GameEdition edition = GameIso.chosen(this) != null ? null : GameEdition.of(this, gameRoot());
+            GameEdition edition = GameIso.chosen(this) != null ? null : GameEdition.of(this, resolvedGameRoot(this));
+            boolean nativeMissingShaders = GameOptions.nativeRenderer(this) && !shaderLibrary(this).isFile();
             boolean emulatedBlocked = !GameOptions.nativeRenderer(this) && emulatedRendererUnsupported(this);
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 launchGame.setEnabled(true);
                 homePlay.setEnabled(true);
+                if (nativeMissingShaders) {
+                    new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                            .setTitle("Missing fh2_shaders.nfsp")
+                            .setMessage("The native renderer needs fh2_shaders.nfsp placed next to the game folder (or up to two parent folders above it). Without it, shaders will fail to load.\n\nExpected location:\n"
+                                    + shaderLibrary(this).getAbsolutePath())
+                            .setPositiveButton(tr(R.string.back), null)
+                            .setNeutralButton(tr(R.string.play_anyway),
+                                    (dialog, which) -> startActivity(new Intent(this, GameActivity.class)))
+                            .show();
+                    return;
+                }
                 if (emulatedBlocked) {
                     new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                             .setTitle(tr(R.string.emulated_renderer_not_supported))
@@ -2050,14 +2248,33 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
 
     // ---- Game folder ---------------------------------------------------------------------------------------
 
+    /** Legacy default game folder on internal storage (used for save export/backup fallback). */
     static File gameRoot() {
         return new File(Environment.getExternalStorageDirectory(), GAME_FOLDER_NAME);
     }
 
+    /**
+     * Resolves the extracted game folder in place: explicit GameOptions.GAME_FOLDER first, then
+     * auto-discovery under GameOptions.ROMS_ROOT, then legacy internal storage path if present.
+     */
+    static File resolvedGameRoot(android.content.Context context) {
+        if (context != null) {
+            String chosen = GameOptions.get(context, GameOptions.GAME_FOLDER);
+            if (!chosen.isEmpty()) {
+                File folder = new File(chosen);
+                if (isValidGameFolder(folder)) return folder;
+            }
+            String roms = GameOptions.get(context, GameOptions.ROMS_ROOT);
+            if (!roms.isEmpty()) {
+                GameFolderDiscovery.Match match = GameFolderDiscovery.discover(context, new File(roms));
+                if (match != null && !match.isIso) return match.path;
+            }
+        }
+        return gameRoot();
+    }
+
     private static boolean isValidGameFolder(File folder) {
-        return new File(folder, "default.xex").isFile() && new File(folder, "media").isDirectory() &&
-                new File(folder, "XMediaFacade_default.xex").isFile() &&
-                new File(folder, "SpeechFacade_default.xex").isFile();
+        return GameFolderDiscovery.isValidExtractedFolder(folder);
     }
 
     private void showChecks(File folder) {
@@ -2094,8 +2311,7 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
             setImportStatus(storageNotice());
             return;
         }
-        File root = gameRoot();
-        if (!root.isDirectory()) root.mkdirs();
+        File root = resolvedGameRoot(this);
         showGameFolder(null);
     }
 
@@ -2125,10 +2341,10 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
     }
 
     private void showGameFolder(String notice) {
-        File root = gameRoot();
+        File root = resolvedGameRoot(this);
         Menu.setRowEnabled(selectFolder, true);
         launchGame.setEnabled(true);
-        // The native renderer's requirement row follows the shader library copied in (or removed) meanwhile.
+        // The native renderer's requirement row follows the shader library placed next to the game.
         if (shadersFound != null && shadersFound != shaderLibrary(this).isFile()) rebuildPage(GRAPHICS);
         File iso = GameIso.chosen(this);
         selectIso.setVisibility(View.VISIBLE);
@@ -2140,22 +2356,28 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
             // The game reads the disc image in place: no folder to check.
             checksList.removeAllViews();
             addCheck(iso.getName(), true);
+            File lib = shaderLibrary(this);
+            addCheck("fh2_shaders.nfsp", lib.isFile());
             setImportStatus((notice == null ? "" : notice + "\n") + tr(R.string.reading_straight_from_the_iso) +
                     iso.getAbsolutePath());
             setGameReady(true);
-            Menu.titleOf(selectFolder).setText(tr(R.string.use_an_extracted_folder));
+            Menu.titleOf(selectFolder).setText("Choose ROMs or game folder");
             return;
         }
         showChecks(root);
         if (isValidGameFolder(root)) {
-            setImportStatus((notice == null ? "" : notice + "\n") + tr(R.string.internal_storage) +
-                    GAME_FOLDER_NAME);
+            File lib = shaderLibrary(this);
+            addCheck("fh2_shaders.nfsp", lib.isFile());
+            setImportStatus((notice == null ? "" : notice + "\n") + "Reading in place: " + root.getAbsolutePath());
             setGameReady(true);
-            Menu.titleOf(selectFolder).setText(tr(R.string.change_the_game_folder));
+            Menu.titleOf(selectFolder).setText("Change ROMs or game folder");
         } else {
-            setImportStatus(tr(R.string.choose_the_game_s_extracted_folder, GAME_FOLDER_NAME));
+            String roms = GameOptions.get(this, GameOptions.ROMS_ROOT);
+            setImportStatus(roms.isEmpty()
+                    ? "Pick your SD card ROMs folder (or the Forza Horizon 2 folder directly). Extracted folders are preferred over .iso files, and fh2_shaders.nfsp is loaded from right next to the game."
+                    : "No valid Forza Horizon 2 folder or .iso found inside: " + roms);
             setGameReady(false);
-            Menu.titleOf(selectFolder).setText(tr(R.string.choose_the_game_folder));
+            Menu.titleOf(selectFolder).setText("Choose ROMs or game folder");
         }
     }
 
@@ -2200,6 +2422,62 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
             if (resultCode == RESULT_OK && data != null && data.getData() != null) useIso(data.getData());
             return;
         }
+        if (requestCode == REQUEST_SHADER_PICK) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                File picked = GameIso.pathOf(this, data.getData());
+                if (picked == null || !picked.exists()) {
+                    toast("Could not resolve shader file path.");
+                    return;
+                }
+                if (picked.isFile() || picked.isDirectory()) {
+                    GameOptions.setCommit(this, GameOptions.SHADER_PATH, picked.getAbsolutePath());
+                    showGameFolder(null);
+                    rebuildPage(GAME);
+                    rebuildPage(GRAPHICS);
+                    toast("Shader path set: " + picked.getName());
+                }
+            }
+            return;
+        }
+        if (requestCode == REQUEST_SAVES_FOLDER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                File picked = GameIso.treePathOf(data.getData());
+                if (picked == null) {
+                    toast("Could not resolve saves folder path.");
+                    return;
+                }
+                AppStorageMover.moveUserRoot(this, picked, (ok, msg) -> {
+                    toast(msg);
+                    if (ok) rebuildPage(GAME);
+                });
+            }
+            return;
+        }
+        if (requestCode == REQUEST_APPDATA_FOLDER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                File picked = GameIso.treePathOf(data.getData());
+                if (picked == null) {
+                    toast("Could not resolve app files folder path.");
+                    return;
+                }
+                AppStorageMover.moveAppDataRoot(this, picked, (ok, msg) -> {
+                    toast(msg);
+                    if (ok) rebuildPage(GAME);
+                });
+            }
+            return;
+        }
+        if (requestCode == REQUEST_LEGACY_BACKUP) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                File picked = GameIso.treePathOf(data.getData());
+                if (picked != null && picked.isDirectory()) {
+                    openLegacyImporter(picked);
+                } else {
+                    toast("Could not resolve backup folder path.");
+                }
+            }
+            return;
+        }
         if (requestCode != REQUEST_GAME_FOLDER || resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
@@ -2221,46 +2499,37 @@ ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
         if (requestCode == REQUEST_LEGACY_STORAGE) storageAccessAnswered();
     }
 
-    // Copies the picked folder into a staging folder and only swaps it in once it is complete and valid, so an
-    // interrupted import never leaves a half game in place.
+    // Resolves the picked folder (game folder, console folder, or SD card ROMs root) in place with
+    // zero copying. Extracted folders are always preferred over .iso files.
     private void importGameFolder(Uri tree) {
+        File picked = GameIso.treePathOf(tree);
+        if (picked == null || !picked.isDirectory()) {
+            setImportStatus("Could not resolve folder path for direct access. Make sure all-files access is granted.");
+            return;
+        }
         Menu.setRowEnabled(selectFolder, false);
         setGameReady(false);
         launchGame.setEnabled(false);
-        playStatus.setText(tr(R.string.copying_the_game));
-        setImportStatus(tr(R.string.copying_the_game_to_internal_storage) +
-                GAME_FOLDER_NAME + "…");
-        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setImportStatus("Scanning in place: " + picked.getAbsolutePath() + "…");
         worker.execute(() -> {
-            File root = gameRoot();
-            File parent = root.getParentFile();
-            File staging = new File(parent, "." + root.getName() + ".importing");
-            File previous = new File(parent, "." + root.getName() + ".previous");
-            try {
-                deleteRecursively(staging);
-                deleteRecursively(previous);
-                DocumentFile source = DocumentFile.fromTreeUri(this, tree);
-                if (source == null || !source.isDirectory()) throw new IOException(tr(R.string.could_not_open_the_folder));
-                copyDirectory(source, staging, staging.getCanonicalFile(), new long[] {0});
-                if (!isValidGameFolder(staging)) {
-                    throw new IOException(tr(R.string.the_folder_must_have_default_xex));
+            GameOptions.set(this, GameOptions.ROMS_ROOT, picked.getAbsolutePath());
+            GameFolderDiscovery.Match match = GameFolderDiscovery.discover(this, picked);
+            mainHandler.post(() -> {
+                if (match == null) {
+                    GameOptions.set(this, GameOptions.GAME_FOLDER, "");
+                    GameOptions.set(this, GameOptions.GAME_ISO, "");
+                    showGameFolder("No valid Forza Horizon 2 game folder or .iso found in " + picked.getAbsolutePath());
+                } else if (!match.isIso) {
+                    GameOptions.set(this, GameOptions.GAME_FOLDER, match.path.getAbsolutePath());
+                    GameOptions.set(this, GameOptions.GAME_ISO, "");
+                    showGameFolder("Found extracted folder (preferred): " + match.path.getAbsolutePath());
+                } else {
+                    GameOptions.set(this, GameOptions.GAME_FOLDER, "");
+                    GameOptions.set(this, GameOptions.GAME_ISO, match.path.getAbsolutePath());
+                    showGameFolder("Found disc image (.iso): " + match.path.getAbsolutePath());
                 }
-                if (root.exists()) Files.move(root.toPath(), previous.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                Files.move(staging.toPath(), root.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                deleteRecursively(previous);
-                mainHandler.post(() -> showGameFolder(tr(R.string.game_copied)));
-            } catch (Exception error) {
-                try { deleteRecursively(staging); } catch (IOException ignored) { }
-                mainHandler.post(() -> {
-                    setImportStatus(tr(R.string.import_failed) + error.getMessage());
-                    Menu.setRowEnabled(selectFolder, true);
-                    launchGame.setEnabled(true);
-                    setGameReady(false);
-                });
-            } finally {
-                mainHandler.post(() -> getWindow().clearFlags(
-                        android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
-            }
+                rebuildPage(GRAPHICS);
+            });
         });
     }
 

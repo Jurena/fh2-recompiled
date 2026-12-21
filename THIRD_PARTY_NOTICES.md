@@ -8,7 +8,8 @@ Public License v3.0 (see [LICENSE](LICENSE)).
 
 | Project | Authors | Used for | License |
 |---|---|---|---|
-| [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) v0.10.0 | Tom Clay, with portions from [Xenia](https://xenia.jp) by Ben Vanik and the Xenia contributors | `sdk/`: the PowerPC to C++ code generator, the Xbox 360 kernel and runtime, the Xenos GPU command processing and the Vulkan backend | BSD-3-Clause ([sdk/LICENSE](sdk/LICENSE)) |
+| [FH2 Recompiled](https://github.com/Gabrick75/fh2-recompiled) | Gabrick75 | The upstream Forza Horizon 2 Xbox 360 static recompilation project this AYN Thor Edition fork is built on (base commit `ff06249`, v0.4.5.1) | GPL-3.0 ([LICENSE](LICENSE)) |
+| [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) v0.10.0 (+ v0.15.0 fast-path backports) | Tom Clay, with portions from [Xenia](https://xenia.jp) by Ben Vanik and the Xenia contributors | `sdk/`: the PowerPC to C++ code generator, the Xbox 360 kernel and runtime, the Xenos GPU command processing and the Vulkan backend (with backported v0.15.0 PRs #757, #762, #763) | BSD-3-Clause ([sdk/LICENSE](sdk/LICENSE)) |
 | [NFSMW Recompiled](https://github.com/madelrandel-blip/NFSMW-Recompiled) | madelrandel-blip | The recompilation project layout this one started from: application setup, code generation setup and tools | GPL-3.0 |
 | [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) | StevensND | Changes to the SDK and tools inherited through nfsmw-android; the native renderer (through nfsmw-android) and the shader translator's changes (`tools/xenos/recomp`, from commit `4e3ffc2`) | GPL-3.0 |
 | [nfsmw-android](https://github.com/codepdbh/nfsmw-android) | codepdbh | The Android application shell (launcher, SDL3 activity, touch controls, diagnostics) this one was adapted from; the native renderer in `app/src/nativo` (from commit `a7e6e4c`) | GPL-3.0 |
@@ -49,6 +50,19 @@ ReXGlue SDK v0.10.0.
 | [AndroidX](https://developer.android.com/jetpack/androidx) (core, documentfile, appcompat) | Apache-2.0 |
 | [Material Components for Android](https://github.com/material-components/material-components-android) | Apache-2.0 |
 | [libadrenotools](https://github.com/bylaws/libadrenotools) by Billy Laws, with linkernsbypass (custom Vulkan drivers on Android), stored whole in `sdk/thirdparty/libadrenotools` as in nfsmw-android: it is not part of ReXGlue SDK | BSD-2-Clause |
+| [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) v1.3.0 (commit `02d0374`) by hy300leosquizz and the ZeroFG contributors (Vulkan 1.3 multi-frame generation engine), vendored in `sdk/thirdparty/zerofg` | Apache-2.0 OR GPL-2.0-or-later (used under Apache-2.0; both license files retained) |
+
+### ZeroFG
+
+```text
+ZeroFG — frame generation for mobile GPUs
+https://github.com/ZeroFGLabs/ZeroFG
+Copyright 2026 hy300leosquizz and the ZeroFG contributors
+Version: 1.3.0 (commit 02d0374)
+Used under: Apache-2.0
+Local changes: none in vendored sdk/thirdparty/zerofg/ source; integrated via
+  sdk/src/ui/CMakeLists.txt and sdk/src/ui/vulkan/vulkan_presenter_frame_gen.cpp.
+```
 
 ### FFmpeg and libmspack (LGPL)
 

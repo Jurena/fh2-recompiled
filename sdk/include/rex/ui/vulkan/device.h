@@ -170,6 +170,16 @@ class VulkanDevice {
 
     bool dynamicRendering = false;
 
+    // ZeroFG 1.3 (Vulkan 1.3 synchronization2, extended storage formats, optional fp16 & subgroups).
+    bool synchronization2 = false;
+    bool shaderStorageImageExtendedFormats = false;
+    bool shaderFloat16 = false;
+    uint32_t subgroupSize = 0;
+    uint32_t subgroupMinSize = 0;
+    uint32_t subgroupMaxSize = 0;
+    VkShaderStageFlags subgroupSupportedStages = 0;
+    VkSubgroupFeatureFlags subgroupSupportedOperations = 0;
+
     // VK_EXT_non_seamless_cube_map (#423)
 
     bool nonSeamlessCubeMap = false;
