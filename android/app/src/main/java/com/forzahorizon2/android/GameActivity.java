@@ -189,7 +189,7 @@ public final class GameActivity extends SDLActivity
         lp.setMargins(dp(12), dp(12), 0, 0);
         root.addView(hudOverlay, lp);
 
-        fpsLabel = overlayLabel("-- fps");
+        fpsLabel = overlayLabel(tr(R.string.overlay_fps_placeholder));
         hudOverlay.addView(fpsLabel, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -208,7 +208,7 @@ public final class GameActivity extends SDLActivity
         gp.topMargin = dp(4);
         hudOverlay.addView(graphView, gp);
 
-        usageLabel = overlayLabel("GPU --  CPU --  RAM --\nPWR --");
+        usageLabel = overlayLabel(tr(R.string.overlay_usage_placeholder) + "\n" + tr(R.string.overlay_power_placeholder));
         LinearLayout.LayoutParams up = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         up.topMargin = dp(2);
@@ -995,9 +995,9 @@ public final class GameActivity extends SDLActivity
                     lastScreenRate = screen;
                     if (!isSecondScreenActive() && !isOff) {
                         if (fpsLabel != null) {
-                            String text = fps < 0 ? "-- fps"
-                                    : screen >= 0 ? String.format(java.util.Locale.ROOT, "%.0f fps \u2192 %.0f  %.1f ms", fps, screen, ms)
-                                    : String.format(java.util.Locale.ROOT, "%.0f fps  %.1f ms", fps, ms);
+                            String text = fps < 0 ? tr(R.string.overlay_fps_placeholder)
+                                    : screen >= 0 ? String.format(java.util.Locale.ROOT, "%.0f \u2192 %.0f FPS \u00B7 %.1f ms", fps, screen, ms)
+                                    : String.format(java.util.Locale.ROOT, "%.0f FPS \u00B7 %.1f ms", fps, ms);
                             if (!text.equals(last)) {
                                 fpsLabel.setText(text);
                                 last = text;
@@ -1482,11 +1482,11 @@ public final class GameActivity extends SDLActivity
         SeekBar bar = new SeekBar(this);
         bar.setMax(max - min);
         bar.setProgress(Math.max(0, Math.min(max - min, value - min)));
-        title.setText(label + ": " + value + " %");
+        title.setText(label + ": " + value + "%");
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
-                title.setText(label + ": " + (progress + min) + " %");
+                title.setText(label + ": " + (progress + min) + "%");
                 onValue.set(progress + min);
             }
 

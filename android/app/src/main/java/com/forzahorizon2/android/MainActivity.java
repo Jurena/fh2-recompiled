@@ -83,7 +83,9 @@ public final class MainActivity extends AppCompatActivity {
     private static final String TREE_URI = "tree_uri";
     // Relative to the internal storage root (the "jogos" folder holds the user's games).
     static final String GAME_FOLDER_NAME = "jogos/ForzaHorizon2";
-    static final String PROJECT_URL = "https://github.com/Gabrick75/fh2-recompiled";
+    static final String PROJECT_URL = "https://github.com/Jurena/fh2-recompiled";
+    static final String UPSTREAM_URL = "https://github.com/Gabrick75/fh2-recompiled";
+    static final String ZEROFG_URL = "https://github.com/ZeroFGLabs/ZeroFG";
 
     private TextView importStatus;
     private LinearLayout checksList;
@@ -171,15 +173,14 @@ public final class MainActivity extends AppCompatActivity {
     private void chooseSaveToImport() {
         List<File> saves = SaveTransfer.importable(this);
         if (saves.isEmpty()) {
-            toast(tr(R.string.no_save_to_import_in_jogos) + GAME_FOLDER_NAME +
-                    tr(R.string.saves_exportados_or_saves));
+            toast(tr(R.string.no_save_to_import_in, GAME_FOLDER_NAME));
             return;
         }
         String[] names = new String[saves.size()];
         for (int i = 0; i < names.length; i++) {
             File f = saves.get(i);
             names[i] = f.getName() + (f.getParentFile().equals(SaveTransfer.exportsFolder(this)) ? tr(R.string.export)
-                                                                                               : " · backup");
+                                                                                               : tr(R.string.backup_suffix));
         }
         new android.app.AlertDialog.Builder(this)
                 .setTitle(tr(R.string.import_a_save))
@@ -1003,7 +1004,7 @@ public final class MainActivity extends AppCompatActivity {
         box.addView(slider, lp);
         Runnable show = () -> {
             float value = GameOptions.worldFactor(this, key);
-            String text = (value == Math.round(value) ? String.valueOf(Math.round(value)) : String.valueOf(value)) + "x";
+            String text = (value == Math.round(value) ? String.valueOf(Math.round(value)) : String.valueOf(value)) + "\u00D7";
             // "Reflexos" is masculine in Portuguese and Spanish; grass, shadow distance and crowd are feminine.
             String off = GameOptions.WORLD_REFLECTIONS.equals(key) ? tr(R.string.off_masculine) : tr(R.string.off_feminine);
             readout.setText(value == 0f ? off
@@ -1197,7 +1198,7 @@ public final class MainActivity extends AppCompatActivity {
             // Same rounding as Fh2Escalar (nfsmw_nativo_destinos.cpp): the 1040 target in multiples of 16, at least
             // 64; the 1024x1024 the game resolves scales with it.
             int side = value >= 100 ? 1024 : Math.max(64, ((1040 * value / 100) + 15) & ~15) * 1024 / 1040;
-            percent.setText(value + " %");
+            percent.setText(value + "%");
             size.setText(side + "×" + side + (value >= 100 ? tr(R.string.as_on_the_xbox_360) : ""));
         };
         slider.addOnChangeListener((s, value, fromUser) -> {
@@ -1309,7 +1310,7 @@ public final class MainActivity extends AppCompatActivity {
             } catch (NumberFormatException e) {
                 value = 0;
             }
-            readout.setText(value + " %");
+            readout.setText(value + "%");
         };
         slider.addOnChangeListener((s, value, fromUser) -> {
             if (!fromUser) return;
@@ -1351,13 +1352,13 @@ public final class MainActivity extends AppCompatActivity {
                 // Same rounding as Fh2Escalar (nfsmw_nativo_destinos.cpp): the width in multiples of 16.
                 int value = GameOptions.nativeRenderScalePercent(this);
                 int width = value >= 100 ? 1280 : ((1280 * value / 100) + 15) & ~15;
-                percent.setText(value + " %");
+                percent.setText(value + "%");
                 size.setText(width + "×" + (width * 720 / 1280) + (value >= 100 ? original : ""));
                 return;
             }
             int eighths = GameOptions.renderScaleEighths(GameOptions.renderScalePercent(this), GameOptions.msaa4x(this));
             percent.setText((eighths % 2 == 0 ? String.valueOf(eighths * 25 / 2) : (eighths * 25 / 2) + comma + "5")
-                    + " %");
+                    + "%");
             size.setText((1280 * eighths / 8) + "×" + (720 * eighths / 8) + (eighths == 8 ? original : ""));
         };
         slider.addOnChangeListener((s, value, fromUser) -> {
@@ -1781,10 +1782,13 @@ public final class MainActivity extends AppCompatActivity {
             GameOptions.set(this, GameOptions.DRIVER, name);
             if (!name.equals(previous)) {
                 int cleared = GpuDrivers.clearDriverCaches(this);
-                toast(tr(R.string.driver_chosen) + driverTitle(name)
-                        + (cleared > 0 ? " (cleared " + cleared + " cached files)" : ""));
+                if (cleared > 0) {
+                    toast(tr(R.string.driver_chosen_cleared, driverTitle(name), cleared));
+                } else {
+                    toast(tr(R.string.driver_chosen) + driverTitle(name) + ".");
+                }
             } else {
-                toast(tr(R.string.driver_chosen) + driverTitle(name));
+                toast(tr(R.string.driver_chosen) + driverTitle(name) + ".");
             }
         } else if (choose) {
             String reason = probe == null ? "" : probe.optBoolean("driverNotLoaded") ? notLoaded()
@@ -1873,7 +1877,7 @@ public final class MainActivity extends AppCompatActivity {
         TextView lockPercent = ui.text("", 22, Menu.PRIMARY, true);
         lockBox.addView(lockPercent);
         int lock = Math.max(40, Math.min(100, Math.round(GameOptions.arrowLock(this) * 100)));
-        lockPercent.setText(lock + " %");
+        lockPercent.setText(lock + "%");
         Slider lockSlider = ui.slider(40, 100, 1, lock);
         LinearLayout.LayoutParams lockLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1882,7 +1886,7 @@ public final class MainActivity extends AppCompatActivity {
         lockSlider.addOnChangeListener((s, value, fromUser) -> {
             if (!fromUser) return;
             GameOptions.arrowLock(this, Math.round(value) / 100f);
-            lockPercent.setText(Math.round(value) + " %");
+            lockPercent.setText(Math.round(value) + "%");
         });
         LinearLayout lockRow = ui.stackedRow(tr(R.string.arrow_steering_strength),
                 tr(R.string.how_far_the_arrows_turn_the_wheel), lockBox);
@@ -2120,7 +2124,7 @@ public final class MainActivity extends AppCompatActivity {
                 });
 
         LinearLayout exportSave = ui.actionRow(tr(R.string.export_the_save),
-                tr(R.string.to_jogos) + GAME_FOLDER_NAME + "-saves-exportados", false, v -> withStorageAccess(() -> {
+                tr(R.string.export_save_desc, GAME_FOLDER_NAME), false, v -> withStorageAccess(() -> {
                     try {
                         File target = SaveTransfer.export(this);
                         toast(tr(R.string.save_exported_to_jogos) +
@@ -2249,15 +2253,22 @@ public final class MainActivity extends AppCompatActivity {
                         rootProfile),
                 ui.footer(tr(R.string.logs_and_device_information_in_a)),
                 ui.header(tr(R.string.project)),
-                ui.group(ui.actionRow(tr(R.string.gabrick75_on_github),
-                        PROJECT_URL.replace("https://", ""), false, view -> {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(PROJECT_URL)));
-                    } catch (ActivityNotFoundException e) {
-                        Toast.makeText(this, PROJECT_URL, Toast.LENGTH_LONG).show();
-                    }
-                })),
+                ui.group(
+                        ui.actionRow(tr(R.string.about_link_thor),
+                                PROJECT_URL.replace("https://", ""), false, view -> openUrl(PROJECT_URL)),
+                        ui.actionRow(tr(R.string.about_link_upstream),
+                                UPSTREAM_URL.replace("https://", ""), false, view -> openUrl(UPSTREAM_URL)),
+                        ui.actionRow(tr(R.string.about_link_zerofg),
+                                ZEROFG_URL.replace("https://", ""), false, view -> openUrl(ZEROFG_URL))),
                 ui.footer(tr(R.string.about_footer_summary, version)));
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, url, Toast.LENGTH_LONG).show();
+        }
     }
 
     private static String reportLabel() {
@@ -2666,41 +2677,6 @@ public final class MainActivity extends AppCompatActivity {
         });
     }
 
-    private void copyDirectory(DocumentFile source, File destination, File safeRoot, long[] copiedBytes)
-            throws IOException {
-        if (!destination.getCanonicalFile().toPath().startsWith(safeRoot.toPath())) {
-            throw new IOException(tr(R.string.the_game_folder_has_an_invalid_2));
-        }
-        if (!destination.mkdirs() && !destination.isDirectory()) throw new IOException(tr(R.string.could_not_create_2) + destination);
-        for (DocumentFile child : source.listFiles()) {
-            String name = child.getName();
-            if (name == null || name.isEmpty() || name.equals(".") || name.equals("..") ||
-                    name.contains("/") || name.contains("\\")) {
-                throw new IOException(tr(R.string.the_game_folder_has_an_invalid));
-            }
-            File target = new File(destination, name);
-            if (child.isDirectory()) {
-                copyDirectory(child, target, safeRoot, copiedBytes);
-            } else if (child.isFile()) {
-                try (InputStream input = getContentResolver().openInputStream(child.getUri());
-                     FileOutputStream output = new FileOutputStream(target)) {
-                    if (input == null) throw new IOException(tr(R.string.could_not_read) + name);
-                    byte[] buffer = new byte[1024 * 1024];
-                    for (int count; (count = input.read(buffer)) != -1; ) {
-                        output.write(buffer, 0, count);
-                        copiedBytes[0] += count;
-                        if ((copiedBytes[0] & ((64L * 1024 * 1024) - 1)) < count) {
-                            long total = copiedBytes[0];
-                            mainHandler.post(() -> setImportStatus(tr(R.string.copied) +
-                                    (total / (1024 * 1024)) + tr(R.string.mib_of_7500)));
-                        }
-                    }
-                    output.getFD().sync();
-                }
-            }
-        }
-    }
-
     private static void deleteRecursively(File file) throws IOException {
         if (!file.exists()) return;
         File[] children = file.listFiles();
@@ -2831,7 +2807,7 @@ public final class MainActivity extends AppCompatActivity {
 
     private void message(String text) {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(tr(R.string.diagnostics)).setMessage(text).setPositiveButton("OK", null).show();
+                .setTitle(tr(R.string.diagnostics)).setMessage(text).setPositiveButton(android.R.string.ok, null).show();
     }
 
     // ---- Small helpers -------------------------------------------------------------------------------------

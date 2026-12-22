@@ -18,6 +18,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
+import static com.forzahorizon2.android.AppLanguage.tr;
+
 /**
  * Safely migrates saves/user data or app files (cache/backups/logs) between locations:
  * 1. Check destination is writable and has sufficient free space (StatFs).
@@ -172,31 +174,30 @@ final class AppStorageMover {
         File targetDir = newDir != null ? newDir : AppPaths.defaultUserRoot(context);
         String prefValue = newDir != null ? newDir.getAbsolutePath() : "";
         if (samePath(oldDir, targetDir)) {
-            callback.onDone(true, "Already using " + targetDir.getAbsolutePath());
+            callback.onDone(true, tr(R.string.storage_already_using, targetDir.getAbsolutePath()));
             return;
         }
         if (!isWritableDirectory(targetDir)) {
-            callback.onDone(false, "Destination is not writable: " + targetDir.getAbsolutePath());
+            callback.onDone(false, tr(R.string.storage_not_writable, targetDir.getAbsolutePath()));
             return;
         }
         if (hasCompatibleUserData(targetDir)) {
             new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle("Existing saves found")
-                    .setMessage("The chosen folder already contains FH2 save data:\n" + targetDir.getAbsolutePath()
-                            + "\n\nWhat would you like to do?")
-                    .setPositiveButton("Use existing files", (d, w) -> {
+                    .setTitle(tr(R.string.storage_existing_saves_title))
+                    .setMessage(tr(R.string.storage_existing_saves_msg, targetDir.getAbsolutePath()))
+                    .setPositiveButton(tr(R.string.storage_btn_use_existing), (d, w) -> {
                         GameOptions.setCommit(context, GameOptions.SAVES_PATH, prefValue);
-                        callback.onDone(true, "Switched to existing saves at " + targetDir.getAbsolutePath());
+                        callback.onDone(true, tr(R.string.storage_switched_saves, targetDir.getAbsolutePath()));
                     })
-                    .setNeutralButton("Overwrite by moving mine", (d, w) ->
-                            runPairMove(context, "Moving saves",
+                    .setNeutralButton(tr(R.string.storage_btn_replace), (d, w) ->
+                            runPairMove(context, tr(R.string.storage_moving_saves),
                                     new File[] {oldDir}, new File[] {targetDir},
                                     GameOptions.SAVES_PATH, prefValue, true, callback))
-                    .setNegativeButton("Cancel", (d, w) -> callback.onDone(false, "Cancelled"))
+                    .setNegativeButton(tr(R.string.cancel), (d, w) -> callback.onDone(false, tr(R.string.storage_cancelled)))
                     .show();
             return;
         }
-        runPairMove(context, "Moving saves",
+        runPairMove(context, tr(R.string.storage_moving_saves),
                 new File[] {oldDir}, new File[] {targetDir},
                 GameOptions.SAVES_PATH, prefValue, false, callback);
     }
@@ -216,32 +217,31 @@ final class AppStorageMover {
         String prefValue = newBase != null ? newBase.getAbsolutePath() : "";
 
         if (samePath(oldCache, newCache) && samePath(oldLogs, newLogs)) {
-            callback.onDone(true, "Already using default app files location");
+            callback.onDone(true, tr(R.string.storage_already_default_app));
             return;
         }
         if (!isWritableDirectory(targetCheck)) {
-            callback.onDone(false, "Destination is not writable: " + targetCheck.getAbsolutePath());
+            callback.onDone(false, tr(R.string.storage_not_writable, targetCheck.getAbsolutePath()));
             return;
         }
         if (newBase != null && hasCompatibleAppData(newBase)) {
             new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle("Existing app files found")
-                    .setMessage("The chosen folder already contains FH2 cache/logs/backups:\n" + newBase.getAbsolutePath()
-                            + "\n\nWhat would you like to do?")
-                    .setPositiveButton("Use existing files", (d, w) -> {
+                    .setTitle(tr(R.string.storage_existing_app_title))
+                    .setMessage(tr(R.string.storage_existing_app_msg, newBase.getAbsolutePath()))
+                    .setPositiveButton(tr(R.string.storage_btn_use_existing), (d, w) -> {
                         GameOptions.setCommit(context, GameOptions.APP_DATA_PATH, prefValue);
-                        callback.onDone(true, "Switched to existing app files at " + newBase.getAbsolutePath());
+                        callback.onDone(true, tr(R.string.storage_switched_app, newBase.getAbsolutePath()));
                     })
-                    .setNeutralButton("Overwrite by moving mine", (d, w) ->
-                            runPairMove(context, "Moving app files",
+                    .setNeutralButton(tr(R.string.storage_btn_replace), (d, w) ->
+                            runPairMove(context, tr(R.string.storage_moving_app),
                                     new File[] {oldCache, oldLogs, oldBackups},
                                     new File[] {newCache, newLogs, newBackups},
                                     GameOptions.APP_DATA_PATH, prefValue, true, callback))
-                    .setNegativeButton("Cancel", (d, w) -> callback.onDone(false, "Cancelled"))
+                    .setNegativeButton(tr(R.string.cancel), (d, w) -> callback.onDone(false, tr(R.string.storage_cancelled)))
                     .show();
             return;
         }
-        runPairMove(context, "Moving app files",
+        runPairMove(context, tr(R.string.storage_moving_app),
                 new File[] {oldCache, oldLogs, oldBackups},
                 new File[] {newCache, newLogs, newBackups},
                 GameOptions.APP_DATA_PATH, prefValue, false, callback);
@@ -265,7 +265,7 @@ final class AppStorageMover {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(pad, pad / 2, pad, pad / 2);
         TextView statusText = new TextView(context);
-        statusText.setText("Preparing…");
+        statusText.setText(tr(R.string.storage_preparing));
         statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         ProgressBar bar = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
         bar.setIndeterminate(true);
@@ -300,8 +300,7 @@ final class AppStorageMover {
                 long needed = totalBytes + 16L * 1024 * 1024;
                 long avail = freeBytes(newDirs[0]);
                 if (avail >= 0 && avail < needed) {
-                    throw new IOException("Not enough free space (need " + formatBytes(needed)
-                            + ", available " + formatBytes(avail) + ")");
+                    throw new IOException(tr(R.string.storage_no_space, formatBytes(needed), formatBytes(avail)));
                 }
 
                 // 2. Copy all files
@@ -311,7 +310,7 @@ final class AppStorageMover {
                 final long finalTotalBytes = totalBytes;
                 for (int i = 0; i < oldDirs.length; i++) {
                     if (!newDirs[i].exists() && !newDirs[i].mkdirs()) {
-                        throw new IOException("Could not create " + newDirs[i].getAbsolutePath());
+                        throw new IOException(tr(R.string.could_not_create) + newDirs[i].getAbsolutePath());
                     }
                     for (FileEntry e : batches.get(i)) {
                         File dst = new File(newDirs[i], e.relPath);
@@ -327,22 +326,22 @@ final class AppStorageMover {
                             bar.setIndeterminate(false);
                             int pct = finalTotalBytes > 0 ? (int) Math.min(100, bd * 100 / finalTotalBytes) : 100;
                             bar.setProgress(pct);
-                            statusText.setText("Copying " + fd + "/" + finalTotalFiles
-                                    + " (" + formatBytes(bd) + " / " + formatBytes(finalTotalBytes) + ")");
+                            statusText.setText(tr(R.string.storage_copying, fd, finalTotalFiles,
+                                    formatBytes(bd), formatBytes(finalTotalBytes)));
                         });
                     }
                 }
 
                 // 3. Full verification pass (relative path + exact byte size)
-                main.post(() -> statusText.setText("Verifying files…"));
+                main.post(() -> statusText.setText(tr(R.string.storage_verifying)));
                 for (int i = 0; i < oldDirs.length; i++) {
                     for (FileEntry e : batches.get(i)) {
                         File dst = new File(newDirs[i], e.relPath);
                         if (!dst.isFile()) {
-                            throw new IOException("Verification failed: missing " + e.relPath);
+                            throw new IOException(tr(R.string.storage_verify_missing, e.relPath));
                         }
                         if (dst.length() != e.size) {
-                            throw new IOException("Verification failed: size mismatch for " + e.relPath);
+                            throw new IOException(tr(R.string.storage_verify_size, e.relPath));
                         }
                     }
                 }
@@ -351,7 +350,7 @@ final class AppStorageMover {
                 GameOptions.setCommit(context, prefKey, prefValue);
 
                 // 5. Delete old directories after commit succeeds
-                main.post(() -> statusText.setText("Cleaning up old files…"));
+                main.post(() -> statusText.setText(tr(R.string.storage_cleaning)));
                 for (int i = 0; i < oldDirs.length; i++) {
                     if (oldDirs[i].exists() && !samePath(oldDirs[i], newDirs[i])) {
                         GameActivity.deleteTree(oldDirs[i]);
@@ -362,7 +361,7 @@ final class AppStorageMover {
                 final long copiedBytes = bytesDone;
                 main.post(() -> {
                     dialog.dismiss();
-                    callback.onDone(true, "Moved " + copiedCount + " files (" + formatBytes(copiedBytes) + ") safely");
+                    callback.onDone(true, tr(R.string.storage_moved_ok, copiedCount, formatBytes(copiedBytes)));
                 });
             } catch (Exception err) {
                 // Roll back newly created destination files so nothing half-copied remains
@@ -372,7 +371,7 @@ final class AppStorageMover {
                 }
                 main.post(() -> {
                     dialog.dismiss();
-                    callback.onDone(false, "Move failed (original files untouched): " + err.getMessage());
+                    callback.onDone(false, tr(R.string.storage_move_failed, err.getMessage()));
                 });
             }
         }, "fh2 storage mover").start();

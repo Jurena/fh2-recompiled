@@ -218,7 +218,7 @@ final class LegacyImporter {
                         ? (d.pipelineFromRoot ? tr(R.string.legacy_root_prefix, d.pipelineFile.getAbsolutePath())
                                 : d.pipelineFile.getAbsolutePath() + " (" + AppStorageMover.formatBytes(d.pipelineBytes) + ")")
                         + "\n" + tr(R.string.legacy_item_pipeline_note)
-                        : tr(R.string.legacy_item_private_missing),
+                        : tr(R.string.legacy_item_pipeline_desc) + "\n" + tr(R.string.legacy_item_private_missing),
                 d.pipelineFile != null);
 
         CheckBox cbLogs = addCheckRow(context, panel, tr(R.string.legacy_item_logs),

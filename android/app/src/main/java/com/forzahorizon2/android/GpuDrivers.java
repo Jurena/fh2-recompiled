@@ -109,18 +109,18 @@ final class GpuDrivers {
         String lower = name.toLowerCase(Locale.ROOT);
         if (lower.contains("adreno")) {
             if (lower.matches(".*adreno\\s*7\\d\\d.*")) {
-                return name + ": Use Mesa Turnip (recommended: Mr. Purple T31v1 for native ports, T31v2, or StevenMXZ Turnip v27.0.0-R4; if glitches appear try TU_DEBUG=noubwc). Avoid Balemuni Apex v2 and R4-patch. Pipeline caches are cleared automatically when switching drivers.";
+                return tr(R.string.gpu_rec_adreno_7xx, name);
             }
             if (lower.matches(".*adreno\\s*6\\d\\d.*")) {
-                return name + ": Use Mesa Turnip (libadrenotools) instead of the stock driver for better performance and shader support. Pipeline caches are cleared automatically when switching drivers.";
+                return tr(R.string.gpu_rec_adreno_6xx, name);
             }
             if (lower.matches(".*adreno\\s*8\\d\\d.*")) {
-                return name + ": Use an Adreno 8xx-compatible Mesa Turnip build when available (or the system driver until tested). Pipeline caches are cleared automatically when switching drivers.";
+                return tr(R.string.gpu_rec_adreno_8xx, name);
             }
-            return name + ": Custom Mesa Turnip packages are recommended via libadrenotools. Pipeline caches are cleared automatically when switching drivers.";
+            return tr(R.string.gpu_rec_adreno_other, name);
         }
         if (lower.contains("mali") || lower.contains("immortalis") || lower.contains("xclipse")) {
-            return name + ": Use the system driver (Turnip/adrenotools is Adreno-only). Pipeline caches are cleared automatically when switching drivers.";
+            return tr(R.string.gpu_rec_non_adreno, name);
         }
         return null;
     }

@@ -217,7 +217,7 @@ final class UsageMonitor {
         for (int i = 0; i < powerCount; i++) sum += powerWatts[i];
         double watts = sum / powerCount;
         String text = String.format(Locale.ROOT, "PWR %.1f W", watts);
-        if (fps > 0 && watts > 0.1) text += String.format(Locale.ROOT, "  %.1f fps/W", fps / watts);
+        if (fps > 0 && watts > 0.1) text += String.format(Locale.ROOT, "  %.1f FPS/W", fps / watts);
         return text;
     }
 

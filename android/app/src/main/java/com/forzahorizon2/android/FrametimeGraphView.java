@@ -134,7 +134,7 @@ final class FrametimeGraphView extends View {
         drawRefLine(canvas, 33.33f, "30", padLeft, padTop, gw, gh, d);
 
         if (count == 0) {
-            canvas.drawText("frametime --", padLeft + 2f * d, 11f * d, statsPaint);
+            canvas.drawText(tr(R.string.graph_frametime_placeholder), padLeft + 2f * d, 11f * d, statsPaint);
             return;
         }
 
@@ -208,7 +208,7 @@ final class FrametimeGraphView extends View {
             stats = tr(R.string.graph_legend_paced, latestGuestMs, latestPacedMs);
         } else {
             float avg = sum / count;
-            stats = String.format(Locale.ROOT, "min %.1f  avg %.1f  max %.1f ms", min, avg, max);
+            stats = tr(R.string.graph_legend_minmax, min, avg, max);
         }
         canvas.drawText(stats, padLeft + 2f * d, 11f * d, statsPaint);
     }

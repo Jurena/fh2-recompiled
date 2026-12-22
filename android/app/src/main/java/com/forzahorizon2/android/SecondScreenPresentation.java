@@ -161,18 +161,18 @@ final class SecondScreenPresentation extends Presentation {
         fpsRow.setOrientation(LinearLayout.HORIZONTAL);
         fpsRow.setGravity(Gravity.BOTTOM);
         fpsBig = new TextView(getContext());
-        fpsBig.setText("-- FPS");
+        fpsBig.setText(tr(R.string.overlay_fps_placeholder));
         fpsBig.setTextColor(Color.WHITE);
-        fpsBig.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
+        fpsBig.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
         fpsBig.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
         fpsRow.addView(fpsBig);
 
         frametimeText = new TextView(getContext());
-        frametimeText.setText("  -- ms");
+        frametimeText.setText(tr(R.string.overlay_ms_placeholder));
         frametimeText.setTextColor(Menu.ACCENT_TEXT);
         frametimeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         frametimeText.setTypeface(Typeface.MONOSPACE);
-        frametimeText.setPadding(dp(8), 0, 0, dp(4));
+        frametimeText.setPadding(0, 0, 0, dp(3));
         fpsRow.addView(frametimeText);
         telemetryCard.addView(fpsRow);
 
@@ -192,7 +192,7 @@ final class SecondScreenPresentation extends Presentation {
         telemetryCard.addView(graphView, gp);
 
         usageText = new TextView(getContext());
-        usageText.setText("GPU --   CPU --   RAM --");
+        usageText.setText(tr(R.string.overlay_usage_placeholder));
         usageText.setTextColor(0xFFDADAE2);
         usageText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         usageText.setTypeface(Typeface.MONOSPACE);
@@ -200,7 +200,7 @@ final class SecondScreenPresentation extends Presentation {
         telemetryCard.addView(usageText);
 
         powerText = new TextView(getContext());
-        powerText.setText("PWR --");
+        powerText.setText(tr(R.string.overlay_power_placeholder));
         powerText.setTextColor(0xFF9E9EAA);
         powerText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         powerText.setTypeface(Typeface.MONOSPACE);
@@ -286,9 +286,9 @@ final class SecondScreenPresentation extends Presentation {
         if (!fg) {
             statusPill.setText(tr(R.string.second_screen_fg_off));
         } else if (screenRate >= 1f) {
-            statusPill.setText(String.format(Locale.ROOT, "FG %d\u00D7 \u00B7 %.0f Hz", mult, screenRate));
+            statusPill.setText(tr(R.string.second_screen_fg_hz, mult, screenRate));
         } else {
-            statusPill.setText("FG " + mult + "\u00D7");
+            statusPill.setText(tr(R.string.second_screen_fg_mult, mult));
         }
     }
 
@@ -302,17 +302,17 @@ final class SecondScreenPresentation extends Presentation {
         String mode = actions.getOverlayMode();
         if (GameOptions.OVERLAY_OFF.equals(mode)) return;
         if (fps < 0) {
-            fpsBig.setText("-- FPS");
-            frametimeText.setText("  -- ms");
+            fpsBig.setText(tr(R.string.overlay_fps_placeholder));
+            frametimeText.setText(tr(R.string.overlay_ms_placeholder));
             latencyText.setVisibility(View.GONE);
             return;
         }
         if (fg && screenRate >= 0) {
-            fpsBig.setText(String.format(Locale.ROOT, "%.0f \u2192 %.0f", fps, screenRate));
+            fpsBig.setText(String.format(Locale.ROOT, "%.0f \u2192 %.0f FPS", fps, screenRate));
         } else {
             fpsBig.setText(String.format(Locale.ROOT, "%.0f FPS", fps));
         }
-        frametimeText.setText(String.format(Locale.ROOT, "  %.1f ms", ms));
+        frametimeText.setText(String.format(Locale.ROOT, " \u00B7 %.1f ms", ms));
 
         if (fg && holdMs >= 0f) {
             String lat = fgGpuMs >= 0f
