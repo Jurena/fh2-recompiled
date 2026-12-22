@@ -7,27 +7,28 @@
 // At startup, before the game creates its threads (they inherit the mask), every thread of the process is
 // limited to the fast cores (CoreSpeeds below). SoCs without a slow cluster (Snapdragon 8 Elite: 4.32 and 3.53 GHz)
 // keep every core.
+#include <android/api-level.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
+#include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
-#include <sstream>
 #include <string>
-#include <vector>
-#include <pthread.h>
-#include <chrono>
 #include <thread>
-#include <map>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/audio/xma/decoder.h>
@@ -151,7 +152,16 @@ bool IsNativeRingTid(pid_t tid) {
 
 bool NamedLikeNativeRing(const std::string& name) { return name.rfind("GPU anillo", 0) == 0; }
 
+#ifndef FH2_BUILD_MARCH
+#define FH2_BUILD_MARCH "unknown"
+#endif
+#ifndef FH2_BUILD_LTO
+#define FH2_BUILD_LTO "unknown"
+#endif
+
 extern "C" void fh2_android_nucleos_grandes_aplicar() {
+  REXLOG_INFO("[android] build flags: march={} lto={} minSdk={} api={}", FH2_BUILD_MARCH, FH2_BUILD_LTO,
+              __ANDROID_MIN_SDK_VERSION__, android_get_device_api_level());
   if (!REXCVAR_GET(fh2_android_nucleos_grandes)) {
     return;
   }
@@ -295,6 +305,77 @@ REXCVAR_DEFINE_STRING(fh2_android_afinidade, "auto", "FH2",
 
 namespace {
 
+struct ThreadSnapshot {
+  pid_t tid = 0;
+  std::string comm;
+  unsigned long long ticks = 0;
+};
+
+// Lightweight /proc/self/task/<tid>/stat parser using open/read + strtoull (no iostream/stoull allocations).
+// Reads both the thread comm name (inside parentheses) and utime + stime (fields 14 and 15).
+bool ReadThreadStat(pid_t tid, std::string& comm_out, unsigned long long& ticks_out) {
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", int(tid));
+  const int fd = open(path, O_RDONLY);
+  if (fd < 0) return false;
+  char buf[512];
+  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+
+  const char* open_paren = std::strchr(buf, '(');
+  const char* close_paren = std::strrchr(buf, ')');
+  if (!open_paren || !close_paren || close_paren <= open_paren) return false;
+
+  comm_out.assign(open_paren + 1, size_t(close_paren - open_paren - 1));
+
+  // Field 3 (state) starts right after ") ". Skip fields 3..13 to land on field 14 (utime) and field 15 (stime).
+  const char* p = close_paren + 1;
+  while (*p == ' ') ++p;
+  for (int field = 3; field < 14; ++field) {
+    while (*p && *p != ' ') ++p;
+    while (*p == ' ') ++p;
+    if (!*p) return false;
+  }
+  char* end = nullptr;
+  const unsigned long long utime = std::strtoull(p, &end, 10);
+  if (end == p) return false;
+  p = end;
+  while (*p == ' ') ++p;
+  const unsigned long long stime = std::strtoull(p, &end, 10);
+  if (end == p) return false;
+  ticks_out = utime + stime;
+  return true;
+}
+
+void WalkProcTasks(std::vector<ThreadSnapshot>& out) {
+  out.clear();
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+    const pid_t tid = pid_t(std::strtol(entry.path().filename().c_str(), nullptr, 10));
+    if (tid <= 0) continue;
+    ThreadSnapshot snap;
+    snap.tid = tid;
+    if (!ReadThreadStat(tid, snap.comm, snap.ticks)) continue;
+    out.push_back(std::move(snap));
+  }
+}
+
+unsigned long long FindPrevTicks(const std::vector<ThreadSnapshot>& prev, pid_t tid) {
+  for (const auto& s : prev) {
+    if (s.tid == tid) return s.ticks;
+  }
+  return 0;
+}
+
+bool HasPrevTid(const std::vector<ThreadSnapshot>& prev, pid_t tid) {
+  for (const auto& s : prev) {
+    if (s.tid == tid) return true;
+  }
+  return false;
+}
+
 struct AffinityRule {
   std::string prefix;  // "" = any thread ("*")
   cpu_set_t cores;
@@ -341,41 +422,6 @@ std::vector<AffinityRule> ParseRules(const std::string& text) {
   return rules;
 }
 
-void AffinityLoop(std::vector<AffinityRule> rules) {
-  pthread_setname_np(pthread_self(), "fh2 afinidade");
-  std::map<int, std::string> applied;  // tid -> rule prefix last applied
-  std::map<int, uint32_t> resets;      // tid -> count of OS resets since last log
-  while (true) {
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
-      const int tid = std::atoi(entry.path().filename().c_str());
-      std::ifstream comm(entry.path() / "comm");
-      std::string name;
-      std::getline(comm, name);
-      for (const auto& rule : rules) {
-        if (name.compare(0, rule.prefix.size(), rule.prefix) != 0) continue;
-        // A driver thread with the ring's inherited name goes on to the next rule ("*").
-        if (!rule.prefix.empty() && NamedLikeNativeRing(rule.prefix) && !IsNativeRingTid(tid)) continue;
-        cpu_set_t current;
-        if (sched_getaffinity(tid, sizeof(current), &current) == 0 && !CPU_EQUAL(&current, &rule.cores)) {
-          sched_setaffinity(tid, sizeof(rule.cores), &rule.cores);
-          if (applied[tid] != rule.prefix) {
-            if (!rule.prefix.empty()) {
-              REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}'", name, tid, rule.prefix);
-            }
-            applied[tid] = rule.prefix;
-            resets[tid] = 0;
-          } else if (!rule.prefix.empty() && (++resets[tid] % 30u) == 0u) {
-            REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}' (reaplicada {} veces tras cambio del SO)", name, tid,
-                        rule.prefix, resets[tid]);
-          }
-        }
-        break;
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-  }
-}
-
 }  // namespace
 
 // 'auto': the command processor (the bottleneck) of either renderer alone on the fastest core, every other thread
@@ -398,30 +444,6 @@ std::string AutoAffinityRules() {
   // the fastest core idle and put its ring thread with the game's threads on the other four.
   const std::string rapido = std::to_string(fastest);
   return "GPU Commands=" + rapido + ";GPU anillo=" + rapido + ";*=" + others;
-}
-
-namespace fh2_jogo_rapido {
-
-// Starts the dynamic affinity loop; true when the loop took over (the cvar is consumed).
-bool Iniciar();
-
-}  // namespace fh2_jogo_rapido
-
-extern "C" void fh2_android_afinidade_iniciar() {
-  std::string text = REXCVAR_GET(fh2_android_afinidade);
-  if (text == "jogo-rapido" || text == "jogo_rapido") {
-    if (fh2_jogo_rapido::Iniciar()) return;
-    return;  // already logged why there is nothing to pin (e.g. no slow cluster)
-  }
-  if (text == "auto") text = AutoAffinityRules();
-  if (text.empty() || text == "off") return;
-  auto rules = ParseRules(text);
-  if (rules.empty()) {
-    REXLOG_WARN("[afinidade] regras inválidas: '{}'", text);
-    return;
-  }
-  REXLOG_INFO("[afinidade] {} regras: {}", rules.size(), text);
-  std::thread(AffinityLoop, std::move(rules)).detach();
 }
 
 // ADPF: Android's performance hints (APerformanceHint, NDK, API 33+). The system is told the frame time we aim for
@@ -448,6 +470,11 @@ REXCVAR_DEFINE_BOOL(fh2_android_adpf, true, "FH2",
 
 namespace {
 
+struct AdpfThread {
+  pid_t tid = 0;
+  int64_t prev_ns = -1;
+};
+
 struct Adpf {
   using GetManager = void* (*)();
   using CreateSession = void* (*)(void*, const int32_t*, size_t, int64_t);
@@ -461,11 +488,16 @@ struct Adpf {
   SetPreferPowerEfficiency prefer_efficiency = nullptr;
   void* session = nullptr;
   int64_t target_ns = 0;
-  std::vector<pid_t> tids;
-  std::map<pid_t, int64_t> cpu_ns;  // each session thread's CPU time at the previous Swap
+  int64_t budget_ns = 0;
+  std::vector<AdpfThread> threads;  // flat sorted vector, updated only by monitor loop
   std::mutex mutex;
   bool tried = false;
-  uint64_t reports = 0;
+  // Periodic telemetry (zero allocations on Swap hot path).
+  uint32_t reports = 0;
+  uint32_t slip_boosts = 0;
+  uint32_t cpu_failures = 0;
+  int64_t sum_reported_ns = 0;
+  int64_t max_reported_ns = 0;
 };
 
 Adpf& AdpfState() {
@@ -488,68 +520,398 @@ int64_t ThreadCpuNs(pid_t tid) {
   return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 
-// CPU ticks of every thread, by name.
-std::map<pid_t, std::pair<std::string, unsigned long long>> ThreadTicks() {
-  std::map<pid_t, std::pair<std::string, unsigned long long>> out;
-  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
-    const pid_t tid = pid_t(std::atoi(entry.path().filename().c_str()));
-    std::ifstream stat(entry.path() / "stat");
-    std::string line;
-    std::getline(stat, line);
-    const size_t open = line.find('('), close = line.rfind(')');
-    if (open == std::string::npos || close == std::string::npos) continue;
-    std::istringstream fields(line.substr(close + 2));
-    std::string field;
-    unsigned long long utime = 0, stime = 0;
-    for (int i = 3; i <= 15 && fields >> field; ++i) {
-      if (i == 14) utime = std::stoull(field);
-      if (i == 15) stime = std::stoull(field);
-    }
-    out[tid] = {line.substr(open + 1, close - open - 1), utime + stime};
+std::string FormatTidList(const std::vector<pid_t>& tids) {
+  std::string out;
+  for (pid_t tid : tids) {
+    if (!out.empty()) out += ',';
+    out += std::to_string(tid);
   }
   return out;
 }
 
-// Every 2 s: the session's threads are the native ring thread and the three game threads (XThread*) that used the
-// most CPU in the last 2 s.
-void AdpfThreadLoop() {
-  pthread_setname_np(pthread_self(), "fh2 adpf");
-  auto before = ThreadTicks();
-  while (true) {
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-    const auto now = ThreadTicks();
-    std::vector<std::pair<unsigned long long, pid_t>> game;
-    std::vector<pid_t> chosen;
-    for (const auto& [tid, info] : now) {
-      const auto b = before.find(tid);
-      const unsigned long long used = b == before.end() ? 0 : info.second - b->second.second;
-      if ((NamedLikeNativeRing(info.first) && IsNativeRingTid(tid)) || info.first.rfind("GPU Commands", 0) == 0) {
-        chosen.push_back(tid);
-      } else if (info.first.rfind("XThread", 0) == 0 && used > 0) {
-        game.emplace_back(used, tid);
+void UpdateAdpfFromSnapshot(const std::vector<ThreadSnapshot>& prev,
+                            const std::vector<ThreadSnapshot>& now) {
+  Adpf& a = AdpfState();
+  {
+    std::lock_guard<std::mutex> lock(a.mutex);
+    if (!a.get_manager) return;
+  }
+
+  std::vector<std::pair<unsigned long long, pid_t>> game;
+  std::vector<pid_t> chosen;
+  pid_t ring_tid = -1;
+  for (const auto& info : now) {
+    const unsigned long long used =
+        HasPrevTid(prev, info.tid) ? (info.ticks - FindPrevTicks(prev, info.tid)) : 0;
+    if ((NamedLikeNativeRing(info.comm) && IsNativeRingTid(info.tid)) ||
+        info.comm.rfind("GPU Commands", 0) == 0) {
+      chosen.push_back(info.tid);
+      ring_tid = info.tid;
+    } else if (info.comm.rfind("XThread", 0) == 0 && used > 0) {
+      game.emplace_back(used, info.tid);
+    }
+  }
+  std::sort(game.rbegin(), game.rend());
+  for (size_t i = 0; i < game.size() && i < 3; ++i) chosen.push_back(game[i].second);
+  std::sort(chosen.begin(), chosen.end());
+  if (chosen.empty()) return;
+
+  std::lock_guard<std::mutex> lock(a.mutex);
+  bool same = (chosen.size() == a.threads.size());
+  for (size_t i = 0; same && i < chosen.size(); ++i) {
+    if (chosen[i] != a.threads[i].tid) same = false;
+  }
+  if (same) return;
+
+  const bool is_initial = (a.session == nullptr);
+  const pid_t prev_busiest = game.empty() ? -1 : game[0].second;
+  const char* reason = is_initial ? "inicial"
+                       : (ring_tid > 0 && std::find_if(a.threads.begin(), a.threads.end(),
+                                                       [ring_tid](const AdpfThread& t) {
+                                                         return t.tid == ring_tid;
+                                                       }) == a.threads.end())
+                           ? "anel/ring"
+                       : (prev_busiest > 0) ? "XThread mais ocupado"
+                                            : "lista alterada";
+
+  if (!a.session) {
+    a.target_ns = AdpfTargetNs();
+    a.budget_ns = int64_t(double(a.target_ns) / 0.85);
+    a.session = a.create_session(a.get_manager(), chosen.data(), chosen.size(), a.target_ns);
+    if (a.session && a.prefer_efficiency) a.prefer_efficiency(a.session, false);
+    REXLOG_INFO(
+        "[adpf] sessao {} com {} threads [{}] (alvo {:.1f} ms, orcamento {:.1f} ms; trabalho = CPU da thread mais "
+        "ocupada)",
+        a.session ? "criada" : "NAO criada", chosen.size(), FormatTidList(chosen), double(a.target_ns) / 1e6,
+        double(a.budget_ns) / 1e6);
+  } else {
+    if (a.set_threads) a.set_threads(a.session, chosen.data(), chosen.size());
+    REXLOG_INFO("[adpf] threads atualizadas ({}): {} [{}]", reason, chosen.size(), FormatTidList(chosen));
+  }
+
+  // Build new flat vector preserving prev_ns for surviving TIDs.
+  std::vector<AdpfThread> next;
+  next.reserve(chosen.size());
+  for (pid_t tid : chosen) {
+    int64_t prev_ns = -1;
+    for (const auto& old : a.threads) {
+      if (old.tid == tid) {
+        prev_ns = old.prev_ns;
+        break;
       }
     }
-    before = now;
-    std::sort(game.rbegin(), game.rend());
-    for (size_t i = 0; i < game.size() && i < 3; ++i) chosen.push_back(game[i].second);
-    std::sort(chosen.begin(), chosen.end());
-    Adpf& a = AdpfState();
-    std::lock_guard<std::mutex> lock(a.mutex);
-    if (chosen.empty() || chosen == a.tids) continue;
-    if (!a.session) {
-      a.target_ns = AdpfTargetNs();
-      a.session = a.create_session(a.get_manager(), chosen.data(), chosen.size(), a.target_ns);
-      if (a.session && a.prefer_efficiency) a.prefer_efficiency(a.session, false);
-      REXLOG_INFO("[adpf] sessao {} com {} threads (alvo {:.1f} ms; trabalho = CPU da thread mais ocupada)",
-                  a.session ? "criada" : "NAO criada", chosen.size(), double(a.target_ns) / 1e6);
-    } else if (a.set_threads) {
-      a.set_threads(a.session, chosen.data(), chosen.size());
-    }
-    a.tids = chosen;
+    next.push_back(AdpfThread{tid, prev_ns});
+  }
+  a.threads.swap(next);
+}
+
+// 'jogo-rapido' helpers
+bool IsGameThread(const std::string& name) {
+  // Kernel thread names (comm) are truncated to 15 chars: "Main XThread" stays readable, "XThreadABCD
+  // (12345678)" becomes "XThreadABCD (12". Both are the game's threads (sdk/src/system/kernel_state.cpp and
+  // xthread.cpp); the ring ("GPU anillo nat", "GPU Commands", "GPU VSync nativ") never matches these prefixes.
+  return name.rfind("XThread", 0) == 0 || name.rfind("Main XThread", 0) == 0;
+}
+
+// The threads that keep the sound going: AAudio's callback thread ("AudioTrack", or "AAudio_N" on the MMAP path),
+// SDL's playback thread ("SDLAudioP1"), the Audio Worker that runs the game's audio callback, the XMA Decoder and
+// the SDL pump ("Audio bomba"). Each is light, but it has to run within its 5.3 ms block.
+bool IsAudioThread(const std::string& name) {
+  return name.rfind("Audio", 0) == 0 || name.rfind("AAudio", 0) == 0 || name.rfind("SDLAudio", 0) == 0 ||
+         name.rfind("XMA Decoder", 0) == 0;
+}
+
+bool IsRingThread(pid_t tid, const std::string& name) {
+  return name.rfind("GPU Commands", 0) == 0 || (NamedLikeNativeRing(name) && IsNativeRingTid(tid)) ||
+         name.rfind("GPU VSync", 0) == 0;
+}
+
+void SetMask(pid_t tid, const cpu_set_t& mask) {
+  cpu_set_t current;
+  if (sched_getaffinity(tid, sizeof(current), &current) == 0 && !CPU_EQUAL(&current, &mask)) {
+    sched_setaffinity(tid, sizeof(mask), &mask);
   }
 }
 
+enum class AffinityMode { kNone, kRules, kJogoRapido };
+
+struct MonitorConfig {
+  std::mutex mutex;
+  bool started = false;
+  bool adpf_enabled = false;
+  AffinityMode mode = AffinityMode::kNone;
+  const char* mode_name = "adpf-only";
+  std::vector<AffinityRule> rules;
+  // jogo-rapido config
+  int fastest = -1;
+  cpu_set_t mask_fastest{};
+  cpu_set_t mask_ring{};
+  cpu_set_t mask_rest{};
+  cpu_set_t mask_audio{};
+};
+
+MonitorConfig& GetMonitorConfig() {
+  static MonitorConfig cfg;
+  return cfg;
+}
+
+void ConsolidatedMonitorLoop() {
+  pthread_setname_np(pthread_self(), "fh2 monitor");
+
+  std::vector<ThreadSnapshot> before;
+  std::vector<ThreadSnapshot> now;
+  WalkProcTasks(before);
+
+  // State for rules mode
+  std::map<int, std::string> applied;  // tid -> rule prefix last applied
+  std::map<int, uint32_t> resets;      // tid -> count of OS resets since last log
+
+  // State for jogo-rapido mode
+  std::map<pid_t, std::string> audio_avisados;
+  pid_t elegido = -1;
+  std::string elegido_nombre;
+  int racha = 0;
+
+  // Diagnostics
+  bool ring_seen = false;
+  bool ring_warned = false;
+  uint32_t cycles = 0;
+  uint32_t perf_cycles = 0;
+  int64_t perf_sum_us = 0;
+  int64_t perf_max_us = 0;
+
+  while (true) {
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const auto t0 = std::chrono::steady_clock::now();
+
+    AffinityMode mode = AffinityMode::kNone;
+    bool adpf_enabled = false;
+    std::vector<AffinityRule> rules_copy;
+    int fastest = -1;
+    cpu_set_t mask_fastest{}, mask_ring{}, mask_rest{}, mask_audio{};
+    {
+      MonitorConfig& cfg = GetMonitorConfig();
+      std::lock_guard<std::mutex> lock(cfg.mutex);
+      mode = cfg.mode;
+      adpf_enabled = cfg.adpf_enabled;
+      if (mode == AffinityMode::kRules) {
+        rules_copy = cfg.rules;
+      } else if (mode == AffinityMode::kJogoRapido) {
+        fastest = cfg.fastest;
+        mask_fastest = cfg.mask_fastest;
+        mask_ring = cfg.mask_ring;
+        mask_rest = cfg.mask_rest;
+        mask_audio = cfg.mask_audio;
+      }
+    }
+
+    WalkProcTasks(now);
+    ++cycles;
+
+    if (!ring_seen) {
+      for (const auto& s : now) {
+        if (NamedLikeNativeRing(s.comm) || s.comm.rfind("GPU Commands", 0) == 0) {
+          ring_seen = true;
+          break;
+        }
+      }
+      if (!ring_seen && !ring_warned && cycles >= 5) {
+        ring_warned = true;
+        REXLOG_WARN("[monitor] nenhuma thread 'GPU anillo' ou 'GPU Commands' encontrada apos {} s", cycles * 2);
+      }
+    }
+
+    if (adpf_enabled) {
+      UpdateAdpfFromSnapshot(before, now);
+    }
+
+    if (mode == AffinityMode::kRules) {
+      for (const auto& s : now) {
+        for (const auto& rule : rules_copy) {
+          if (s.comm.compare(0, rule.prefix.size(), rule.prefix) != 0) continue;
+          // A driver thread with the ring's inherited name goes on to the next rule ("*").
+          if (!rule.prefix.empty() && NamedLikeNativeRing(rule.prefix) && !IsNativeRingTid(s.tid)) continue;
+          cpu_set_t current;
+          if (sched_getaffinity(s.tid, sizeof(current), &current) == 0 && !CPU_EQUAL(&current, &rule.cores)) {
+            sched_setaffinity(s.tid, sizeof(rule.cores), &rule.cores);
+            if (applied[s.tid] != rule.prefix) {
+              if (!rule.prefix.empty()) {
+                REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}'", s.comm, s.tid, rule.prefix);
+              }
+              applied[s.tid] = rule.prefix;
+              resets[s.tid] = 0;
+            } else if (!rule.prefix.empty() && (++resets[s.tid] % 30u) == 0u) {
+              REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}' (reaplicada {} veces tras cambio del SO)",
+                          s.comm, s.tid, rule.prefix, resets[s.tid]);
+            }
+          }
+          break;
+        }
+      }
+    } else if (mode == AffinityMode::kJogoRapido) {
+      pid_t ocupado = -1;
+      std::string ocupado_nombre;
+      unsigned long long ocupado_uso = 0;
+      unsigned long long elegido_uso = 0;
+      bool elegido_vive = false;
+      for (const auto& s : now) {
+        if (!IsGameThread(s.comm)) continue;
+        const unsigned long long uso = HasPrevTid(before, s.tid) ? (s.ticks - FindPrevTicks(before, s.tid)) : 0;
+        if (s.tid == elegido) {
+          elegido_vive = true;
+          elegido_uso = uso;
+        }
+        if (uso > ocupado_uso) {
+          ocupado_uso = uso;
+          ocupado = s.tid;
+          ocupado_nombre = s.comm;
+        }
+      }
+      if (ocupado >= 0 && ocupado_uso > 0) {
+        if (elegido < 0 || !elegido_vive) {
+          elegido = ocupado;
+          elegido_nombre = ocupado_nombre;
+          racha = 0;
+          REXLOG_INFO("[afinidade] juego-rapido: '{}' (tid {}) al nucleo mas rapido ({}; +{} ticks)",
+                      elegido_nombre, elegido, fastest, ocupado_uso);
+        } else if (ocupado != elegido) {
+          // Hysteresis: move right away on a clear win (+20 %), otherwise only after two windows behind.
+          if (ocupado_uso >= elegido_uso + elegido_uso / 5) {
+            elegido = ocupado;
+            elegido_nombre = ocupado_nombre;
+            racha = 0;
+            REXLOG_INFO("[afinidade] juego-rapido: '{}' (tid {}) al nucleo mas rapido ({}; +{} ticks contra {})",
+                        elegido_nombre, elegido, fastest, ocupado_uso, elegido_uso);
+          } else if (++racha >= 2) {
+            elegido = ocupado;
+            elegido_nombre = ocupado_nombre;
+            racha = 0;
+            REXLOG_INFO("[afinidade] juego-rapido: '{}' (tid {}) al nucleo mas rapido ({}; dos ventanas sin liderar)",
+                        elegido_nombre, elegido, fastest);
+          }
+        } else {
+          racha = 0;
+        }
+      }
+      // Reapply every window: covers threads created later and masks Android resets after a pause.
+      for (const auto& s : now) {
+        if (s.tid == elegido) {
+          SetMask(s.tid, mask_fastest);
+          continue;
+        }
+        if (IsAudioThread(s.comm) || uint32_t(s.tid) == rex::audio::HiloDelUltimoKickXma()) {
+          if (audio_avisados.emplace(s.tid, s.comm).second) {
+            REXLOG_INFO("[afinidade] juego-rapido: '{}' (tid {}) es de audio: nucleos del anillo y del resto",
+                        s.comm, s.tid);
+          }
+          SetMask(s.tid, mask_audio);
+          continue;
+        }
+        SetMask(s.tid, IsRingThread(s.tid, s.comm) ? mask_ring : mask_rest);
+      }
+    }
+
+    before.swap(now);
+
+    const int64_t elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    perf_sum_us += elapsed_us;
+    if (elapsed_us > perf_max_us) perf_max_us = elapsed_us;
+    ++perf_cycles;
+    if (elapsed_us > 5000) {
+      REXLOG_WARN("[monitor] ciclo lento: {} us ({} threads)", elapsed_us, before.size());
+    } else if (perf_cycles >= 30) {
+      REXLOG_INFO("[monitor] 30 ciclos: avg {} us, max {} us ({} threads)", perf_sum_us / perf_cycles, perf_max_us,
+                  before.size());
+      perf_cycles = 0;
+      perf_sum_us = 0;
+      perf_max_us = 0;
+    }
+  }
+}
+
+void EnsureMonitorStarted(const char* reason) {
+  MonitorConfig& cfg = GetMonitorConfig();
+  std::lock_guard<std::mutex> lock(cfg.mutex);
+  if (cfg.started) {
+    REXLOG_INFO("[monitor] ativado {} (modo atual: {})", reason, cfg.mode_name);
+    return;
+  }
+  cfg.started = true;
+  REXLOG_INFO("[monitor] iniciado em modo {} (origem: {})", cfg.mode_name, reason);
+  std::thread(ConsolidatedMonitorLoop).detach();
+}
+
 }  // namespace
+
+extern "C" void fh2_android_afinidade_iniciar() {
+  std::string text = REXCVAR_GET(fh2_android_afinidade);
+  if (text == "jogo-rapido" || text == "jogo_rapido") {
+    const int total = int(sysconf(_SC_NPROCESSORS_CONF));
+    if (total <= 1 || total > CPU_SETSIZE) return;
+    const CoreSpeeds nucleos = ReadCoreSpeeds();
+    const int fastest = nucleos.fastest;
+    int ring = -1;
+    cpu_set_t mask_fastest, mask_ring, mask_rest, mask_audio;
+    CPU_ZERO(&mask_fastest);
+    CPU_ZERO(&mask_ring);
+    CPU_ZERO(&mask_rest);
+    bool any_slower = false;
+    for (int cpu = 0; cpu < total && fastest >= 0; ++cpu) {
+      if (nucleos.speed[size_t(cpu)] < nucleos.speed[size_t(fastest)]) any_slower = true;
+      if (cpu != fastest && nucleos.fast[size_t(cpu)]) {
+        if (cpu > ring) ring = cpu;
+      }
+    }
+    if (fastest < 0 || !any_slower || ring < 0) {
+      REXLOG_INFO("[afinidade] juego-rapido sin grupo lento: afinidad sin cambios");
+      return;
+    }
+    CPU_SET(fastest, &mask_fastest);
+    CPU_SET(ring, &mask_ring);
+    const std::vector<int> rest = OtherCores(nucleos, fastest, ring);
+    for (const int cpu : rest) CPU_SET(cpu, &mask_rest);
+    std::string resto = JoinCores(rest);
+    if (resto.empty()) {
+      mask_rest = mask_ring;
+      resto = std::to_string(ring);
+    }
+    CPU_OR(&mask_audio, &mask_ring, &mask_rest);
+    REXLOG_INFO("[afinidade] juego-rapido: hilo del juego en {}, anillo en {}, resto en {}", fastest, ring,
+                resto.c_str());
+    {
+      MonitorConfig& cfg = GetMonitorConfig();
+      std::lock_guard<std::mutex> lock(cfg.mutex);
+      cfg.mode = AffinityMode::kJogoRapido;
+      cfg.mode_name = "jogo-rapido";
+      cfg.fastest = fastest;
+      cfg.mask_fastest = mask_fastest;
+      cfg.mask_ring = mask_ring;
+      cfg.mask_rest = mask_rest;
+      cfg.mask_audio = mask_audio;
+    }
+    EnsureMonitorStarted("afinidade");
+    return;
+  }
+
+  const bool is_auto = (text == "auto");
+  if (is_auto) text = AutoAffinityRules();
+  if (text.empty() || text == "off") return;
+  auto rules = ParseRules(text);
+  if (rules.empty()) {
+    REXLOG_WARN("[afinidade] regras inválidas: '{}'", text);
+    return;
+  }
+  REXLOG_INFO("[afinidade] {} regras: {}", rules.size(), text);
+  {
+    MonitorConfig& cfg = GetMonitorConfig();
+    std::lock_guard<std::mutex> lock(cfg.mutex);
+    cfg.mode = AffinityMode::kRules;
+    cfg.mode_name = is_auto ? "auto" : "custom";
+    cfg.rules = std::move(rules);
+  }
+  EnsureMonitorStarted("afinidade");
+}
 
 // Called by the native renderer at each Swap (app/src/nativo/nfsmw_nativo_destinos.cpp): the time since the previous
 // Swap. The work reported is the CPU time of the session's busiest thread since the previous Swap.
@@ -574,206 +936,65 @@ extern "C" void fh2_android_fotograma(int64_t periodo_ns) {
       a.get_manager = nullptr;
       return;
     }
-    std::thread(AdpfThreadLoop).detach();
+    {
+      MonitorConfig& cfg = GetMonitorConfig();
+      std::lock_guard<std::mutex> lock(cfg.mutex);
+      cfg.adpf_enabled = true;
+    }
+    EnsureMonitorStarted("adpf");
   }
   if (!a.get_manager || periodo_ns <= 0) return;
   std::lock_guard<std::mutex> lock(a.mutex);
   if (!a.session) return;
   int64_t trabalho = 0;
-  for (pid_t tid : a.tids) {
-    const int64_t agora = ThreadCpuNs(tid);
-    if (agora < 0) continue;
-    const auto anterior = a.cpu_ns.find(tid);
-    if (anterior != a.cpu_ns.end()) trabalho = std::max(trabalho, agora - anterior->second);
-    a.cpu_ns[tid] = agora;
-  }
-  for (auto it = a.cpu_ns.begin(); it != a.cpu_ns.end();) {  // threads that left the session
-    it = std::find(a.tids.begin(), a.tids.end(), it->first) == a.tids.end() ? a.cpu_ns.erase(it) : std::next(it);
+  for (AdpfThread& t : a.threads) {
+    const int64_t agora = ThreadCpuNs(t.tid);
+    if (agora < 0) {
+      ++a.cpu_failures;
+      continue;
+    }
+    if (t.prev_ns >= 0) trabalho = std::max(trabalho, agora - t.prev_ns);
+    t.prev_ns = agora;
   }
   if (trabalho <= 0) return;  // the first Swap after the session's threads changed
-    // Report actual work duration: use the busiest session thread's CPU time when the frame
-    // met its deadline, and ramp above target when the frame actually slipped past its frame
-    // budget (e.g. GPU-bound at 35-45 ms while CPU is 15 ms). Without the slip boost, ADPF
-    // sees 15 ms < 28.3 ms target and drops clocks during heavy races.
-    const int64_t budget_ns = int64_t(double(a.target_ns) / 0.85);
-    int64_t reported_ns = trabalho;
-    if (budget_ns > 0 && periodo_ns > budget_ns + budget_ns / 20) {
-      const int64_t slip_ns = std::min(periodo_ns - budget_ns, budget_ns);
-      reported_ns = std::max(trabalho, a.target_ns + slip_ns);
-    }
-    reported_ns = std::min(reported_ns, budget_ns * 2);
-    a.report_actual(a.session, reported_ns);
-    if (++a.reports == 300) {
-      REXLOG_INFO("[adpf] 300 quadros relatados (ultimo: cpu {:.1f} ms, reportado {:.1f} ms em {:.1f} ms, alvo {:.1f} ms)",
-                  double(trabalho) / 1e6, double(reported_ns) / 1e6, double(periodo_ns) / 1e6,
-                  double(a.target_ns) / 1e6);
-    }
-}
-
-// 'jogo-rapido': the busiest game thread alone on the fastest core, the ring on its own big core.
-//
-// 'auto' pins the command processor (GPU Commands / GPU anillo nativo) on the fastest core, from when the ring
-// was the bottleneck (+16 %). With the vertex cache the ring is ~20 % cheaper per draw and the game's own thread
-// saturates first in heavy scenery (S23 Ultra: game thread at 90-97 %, GPU at 78-85 % with room on the ring), so
-// the fastest core (X3) should go to whoever limits the frame rate instead. The busiest XThread changes between
-// loads, so it is re-evaluated every 2 s (same cadence as AffinityLoop and the ADPF loop) with hysteresis: the
-// pinned thread only moves when another game thread used clearly more CPU in the window, or when the pinned one
-// stopped being the busiest twice in a row. Static thread names cannot be used: the main thread's name changes
-// every run (XThreadXXXXXXXX), so busy-ness comes from /proc/self/task deltas, like AdpfThreadLoop does.
-namespace fh2_jogo_rapido {
-
-bool IsGameThread(const std::string& name) {
-  // Kernel thread names (comm) are truncated to 15 chars: "Main XThread" stays readable, "XThreadABCD
-  // (12345678)" becomes "XThreadABCD (12". Both are the game's threads (sdk/src/system/kernel_state.cpp and
-  // xthread.cpp); the ring ("GPU anillo nat", "GPU Commands", "GPU VSync nativ") never matches these prefixes.
-  return name.rfind("XThread", 0) == 0 || name.rfind("Main XThread", 0) == 0;
-}
-
-// The threads that keep the sound going: AAudio's callback thread ("AudioTrack", or "AAudio_N" on the MMAP path),
-// SDL's playback thread ("SDLAudioP1"), the Audio Worker that runs the game's audio callback, the XMA Decoder and
-// the SDL pump ("Audio bomba"). Each is light, but it has to run within its 5.3 ms block. Squeezed onto the 'rest'
-// cores with every other game thread (two cores on a POCO X7 Pro), they ran late and the sound came out slow and
-// robotic: ~1,355 blocks per 10 s instead of 1,875, against 1,875 with 'auto'.
-bool IsAudioThread(const std::string& name) {
-  return name.rfind("Audio", 0) == 0 || name.rfind("AAudio", 0) == 0 || name.rfind("SDLAudio", 0) == 0 ||
-         name.rfind("XMA Decoder", 0) == 0;
-}
-
-bool IsRingThread(pid_t tid, const std::string& name) {
-  return name.rfind("GPU Commands", 0) == 0 || (NamedLikeNativeRing(name) && IsNativeRingTid(tid)) ||
-         name.rfind("GPU VSync", 0) == 0;
-}
-
-void SetMask(pid_t tid, const cpu_set_t& mask) {
-  cpu_set_t current;
-  if (sched_getaffinity(tid, sizeof(current), &current) == 0 && !CPU_EQUAL(&current, &mask)) {
-    sched_setaffinity(tid, sizeof(mask), &mask);
-  }
-}
-
-void Loop(int fastest, cpu_set_t mask_fastest, cpu_set_t mask_ring, cpu_set_t mask_rest) {
-  pthread_setname_np(pthread_self(), "fh2 jogo-rapido");
-  // Audio threads, and the game's audio server (the thread sending the XMA kicks), get the ring's core as well
-  // as the rest: every fast core but the one the busiest game thread has to itself.
-  cpu_set_t mask_audio;
-  CPU_OR(&mask_audio, &mask_ring, &mask_rest);
-  std::map<pid_t, std::string> audio_avisados;
-  auto before = ThreadTicks();
-  pid_t elegido = -1;
-  std::string elegido_nombre;
-  int racha = 0;  // windows in a row where the pinned thread was not the busiest (below the margin)
-  while (true) {
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-    const auto now = ThreadTicks();
-    // CPU ticks used in this window, by tid.
-    pid_t ocupado = -1;
-    std::string ocupado_nombre;
-    unsigned long long ocupado_uso = 0;
-    unsigned long long elegido_uso = 0;
-    bool elegido_vive = false;
-    for (const auto& [tid, info] : now) {
-      if (!IsGameThread(info.first)) continue;
-      const auto b = before.find(tid);
-      const unsigned long long uso = b == before.end() ? 0 : info.second - b->second.second;
-      if (tid == elegido) {
-        elegido_vive = true;
-        elegido_uso = uso;
-      }
-      if (uso > ocupado_uso) {
-        ocupado_uso = uso;
-        ocupado = tid;
-        ocupado_nombre = info.first;
-      }
-    }
-    before = now;
-    if (ocupado >= 0 && ocupado_uso > 0) {
-      if (elegido < 0 || !elegido_vive) {
-        elegido = ocupado;
-        elegido_nombre = ocupado_nombre;
-        racha = 0;
-        REXLOG_INFO("[afinidade] juego-rapido: '{}' (tid {}) al nucleo mas rapido ({}; +{} ticks)",
-                    elegido_nombre, elegido, fastest, ocupado_uso);
-      } else if (ocupado != elegido) {
-        // Hysteresis: move right away on a clear win (+20 %), otherwise only after two windows behind, so
-        // loads (where the busiest thread changes) settle instead of flapping every 2 s.
-        if (ocupado_uso >= elegido_uso + elegido_uso / 5) {
-          elegido = ocupado;
-          elegido_nombre = ocupado_nombre;
-          racha = 0;
-          REXLOG_INFO("[afinidade] juego-rapido: '{}' (tid {}) al nucleo mas rapido ({}; +{} ticks contra {})",
-                      elegido_nombre, elegido, fastest, ocupado_uso, elegido_uso);
-        } else if (++racha >= 2) {
-          elegido = ocupado;
-          elegido_nombre = ocupado_nombre;
-          racha = 0;
-          REXLOG_INFO("[afinidade] juego-rapido: '{}' (tid {}) al nucleo mas rapido ({}; dos ventanas sin liderar)",
-                      elegido_nombre, elegido, fastest);
-        }
-      } else {
-        racha = 0;
-      }
-    }
-    // Reapply every window: covers threads created later and masks Android resets after a pause.
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task", ec)) {
-      const pid_t tid = pid_t(std::atoi(entry.path().filename().c_str()));
-      if (tid <= 0) continue;
-      if (tid == elegido) {
-        SetMask(tid, mask_fastest);
-        continue;
-      }
-      std::ifstream comm(entry.path() / "comm");
-      std::string name;
-      std::getline(comm, name);
-      if (IsAudioThread(name) || uint32_t(tid) == rex::audio::HiloDelUltimoKickXma()) {
-        if (audio_avisados.emplace(tid, name).second) {
-          REXLOG_INFO("[afinidade] juego-rapido: '{}' (tid {}) es de audio: nucleos del anillo y del resto", name,
-                      tid);
-        }
-        SetMask(tid, mask_audio);
-        continue;
-      }
-      SetMask(tid, IsRingThread(tid, name) ? mask_ring : mask_rest);
+  // Report actual work duration: use the busiest session thread's CPU time when the frame
+  // met its deadline, and ramp above target when the frame actually slipped past its frame
+  // budget (e.g. GPU-bound at 35-45 ms while CPU is 15 ms). Without the slip boost, ADPF
+  // sees 15 ms < 28.3 ms target and drops clocks during heavy races.
+  const int64_t budget_ns = a.budget_ns;
+  int64_t reported_ns = trabalho;
+  if (budget_ns > 0 && periodo_ns > budget_ns + budget_ns / 20) {
+    const int64_t slip_ns = std::min(periodo_ns - budget_ns, budget_ns);
+    const int64_t boosted = a.target_ns + slip_ns;
+    if (boosted > trabalho) {
+      reported_ns = boosted;
+      ++a.slip_boosts;
     }
   }
-}
-
-bool Iniciar() {
-  const int total = int(sysconf(_SC_NPROCESSORS_CONF));
-  if (total <= 1 || total > CPU_SETSIZE) return false;
-  const CoreSpeeds nucleos = ReadCoreSpeeds();
-  const int fastest = nucleos.fastest;
-  // The ring gets its own big core (the highest-numbered other fast core); the rest share the remaining fast
-  // cores.
-  int ring = -1;
-  cpu_set_t mask_fastest, mask_ring, mask_rest;
-  CPU_ZERO(&mask_fastest);
-  CPU_ZERO(&mask_ring);
-  CPU_ZERO(&mask_rest);
-  bool any_slower = false;
-  for (int cpu = 0; cpu < total && fastest >= 0; ++cpu) {
-    if (nucleos.speed[size_t(cpu)] < nucleos.speed[size_t(fastest)]) any_slower = true;
-    if (cpu != fastest && nucleos.fast[size_t(cpu)]) {
-      if (cpu > ring) ring = cpu;
+  reported_ns = std::min(reported_ns, budget_ns * 2);
+  a.report_actual(a.session, reported_ns);
+  a.sum_reported_ns += reported_ns;
+  if (reported_ns > a.max_reported_ns) a.max_reported_ns = reported_ns;
+  if (++a.reports == 300) {
+    const double avg_ms = double(a.sum_reported_ns) / (300.0 * 1e6);
+    const double max_ms = double(a.max_reported_ns) / 1e6;
+    if (a.cpu_failures > 0) {
+      REXLOG_WARN(
+          "[adpf] 300 quadros: avg {:.1f} ms, max {:.1f} ms, slip_boost={}, cpu_falhas={} (ultimo: cpu {:.1f} ms / "
+          "periodo {:.1f} ms, alvo {:.1f} ms)",
+          avg_ms, max_ms, a.slip_boosts, a.cpu_failures, double(trabalho) / 1e6, double(periodo_ns) / 1e6,
+          double(a.target_ns) / 1e6);
+    } else {
+      REXLOG_INFO(
+          "[adpf] 300 quadros: avg {:.1f} ms, max {:.1f} ms, slip_boost={} (ultimo: cpu {:.1f} ms / periodo {:.1f} ms, "
+          "alvo {:.1f} ms)",
+          avg_ms, max_ms, a.slip_boosts, double(trabalho) / 1e6, double(periodo_ns) / 1e6,
+          double(a.target_ns) / 1e6);
     }
+    a.reports = 0;
+    a.slip_boosts = 0;
+    a.cpu_failures = 0;
+    a.sum_reported_ns = 0;
+    a.max_reported_ns = 0;
   }
-  if (fastest < 0 || !any_slower || ring < 0) {
-    REXLOG_INFO("[afinidade] juego-rapido sin grupo lento: afinidad sin cambios");
-    return false;
-  }
-  CPU_SET(fastest, &mask_fastest);
-  CPU_SET(ring, &mask_ring);
-  const std::vector<int> rest = OtherCores(nucleos, fastest, ring);
-  for (const int cpu : rest) CPU_SET(cpu, &mask_rest);
-  std::string resto = JoinCores(rest);
-  if (resto.empty()) {  // only two cores: the rest shares the ring's core
-    mask_rest = mask_ring;
-    resto = std::to_string(ring);
-  }
-  REXLOG_INFO("[afinidade] juego-rapido: hilo del juego en {}, anillo en {}, resto en {}", fastest, ring,
-              resto.c_str());
-  std::thread(Loop, fastest, mask_fastest, mask_ring, mask_rest).detach();
-  return true;
 }
-
-}  // namespace fh2_jogo_rapido

@@ -64,6 +64,7 @@ final class UsageMonitor {
     private String[] gpuClockFiles;
     private boolean gpuClocksTried;
     private File[] cpuPolicies;
+    private String[] cpuCurPaths, cpuMaxPaths;
     private long gpuCurSum, gpuCapMin = Long.MAX_VALUE;
     private long[] cpuCurSum, cpuCapMin;
     private int clockSamples;
@@ -101,9 +102,16 @@ final class UsageMonitor {
             if (policies != null) {
                 java.util.Arrays.sort(policies, (a, b) -> Integer.compare(policyNumber(a), policyNumber(b)));
                 cpuPolicies = policies;
+                cpuCurPaths = new String[policies.length];
+                cpuMaxPaths = new String[policies.length];
                 cpuCurSum = new long[policies.length];
                 cpuCapMin = new long[policies.length];
                 java.util.Arrays.fill(cpuCapMin, Long.MAX_VALUE);
+                for (int i = 0; i < policies.length; i++) {
+                    String path = policies[i].getPath();
+                    cpuCurPaths[i] = path + "/scaling_cur_freq";
+                    cpuMaxPaths[i] = path + "/scaling_max_freq";
+                }
             }
         }
         if (gpuClockFiles != null) {
@@ -113,8 +121,8 @@ final class UsageMonitor {
         }
         if (cpuPolicies != null) {
             for (int i = 0; i < cpuPolicies.length; i++) {
-                cpuCurSum[i] += Math.max(0, readLong(cpuPolicies[i].getPath() + "/scaling_cur_freq"));
-                long cap = readLong(cpuPolicies[i].getPath() + "/scaling_max_freq");
+                cpuCurSum[i] += Math.max(0, readLong(cpuCurPaths[i]));
+                long cap = readLong(cpuMaxPaths[i]);
                 if (cap > 0) cpuCapMin[i] = Math.min(cpuCapMin[i], cap);
             }
         }

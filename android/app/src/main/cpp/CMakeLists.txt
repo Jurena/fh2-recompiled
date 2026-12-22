@@ -90,6 +90,7 @@ target_link_options(fh2 PRIVATE "-Wl,-Bsymbolic-functions")
 # has 14 GB of RAM. Turn it on once the plain build works.
 option(FH2_ANDROID_LTO "ThinLTO on the game code and the app (Android, Release)" OFF)
 if(FH2_ANDROID_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(FH2_BUILD_LTO_STR "thin")
     foreach(target fh2_recomp fh2)
         if(TARGET ${target})
             target_compile_options(${target} PRIVATE -flto=thin)
@@ -99,4 +100,9 @@ if(FH2_ANDROID_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
     target_link_options(fh2 PRIVATE -flto=thin "-Wl,--thinlto-jobs=${FH2_CORES}"
                         "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache")
     target_link_options(fh2 PRIVATE -Wl,--gc-sections -Wl,--icf=safe)
+else()
+    set(FH2_BUILD_LTO_STR "off")
 endif()
+target_compile_definitions(fh2 PRIVATE
+    FH2_BUILD_MARCH="${FH2_ANDROID_MARCH}"
+    FH2_BUILD_LTO="${FH2_BUILD_LTO_STR}")
