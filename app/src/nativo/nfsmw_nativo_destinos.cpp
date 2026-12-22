@@ -3075,11 +3075,13 @@ class DestinosVulkan final : public DestinosNativos, public ContextoDestinos {
                                 : ms < 150.0 ? 9
                                              : 10;
         ++cubetas_swap_[cubeta];
-        // The worst frame of the interval. The average is not felt; the peak is.
-        if (ms > peor_swap_ms_) {
+        // The worst frame of the interval (ignore > 5 s suspend/resume gaps).
+        if (ms <= 5000.0 && ms > peor_swap_ms_) {
           peor_swap_ms_ = ms;
         }
-        nfsmw::guardia30::Latir(ms);  // the 30 FPS guard decides with this
+        if (ms <= 5000.0) {
+          nfsmw::guardia30::Latir(ms);  // the 30 FPS guard decides with this
+        }
         /*
          * What happens in a frame that runs long.
          *
@@ -3114,7 +3116,7 @@ class DestinosVulkan final : public DestinosNativos, public ContextoDestinos {
          * whole session fits, and since it only writes when there is a stutter it costs nothing in the normal
          * case.
          */
-        if (ms > 60.0 && avisos_tiron_ < 1000) {
+        if (ms > 60.0 && ms <= 5000.0 && avisos_tiron_ < 1000) {
           ++avisos_tiron_;
           /* gpu_ns_ are raw GPU timestamps: multiply by 1.627 to get real milliseconds (see docs/measuring.md). */
           const double gpu_ms = double(gpu_ns_ - tiron_gpu_ns_) / 1e6 * 1.627;

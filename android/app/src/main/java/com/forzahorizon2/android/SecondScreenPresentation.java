@@ -18,21 +18,25 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.Locale;
+
+import static com.forzahorizon2.android.AppLanguage.tr;
+
 /**
- * Dedicated companion Presentation for the AYN Thor secondary OLED panel (1080x1240).
+ * Dedicated companion Presentation for secondary OLED/display panels (e.g. AYN Thor bottom panel).
  *
- * Key design choices from dual-screen Android recomp practice:
- * - Pure #000000 AMOLED background to save battery and prevent distraction/burn-in.
- * - FLAG_NOT_FOCUSABLE kept set so SDL/gamepad input focus NEVER leaves the top game window.
- * - Explicit touch listeners let the player tap Quick Menu controls directly on the bottom screen.
- * - When gameplay is active, shows live telemetry (matching Overlay Mode) keeping the top
- *   1920x1080 screen 100% unobstructed.
+ * - Pure #000000 AMOLED background to minimize burn-in and power draw.
+ * - FLAG_NOT_FOCUSABLE keeps SDL/gamepad input focus on the primary game window.
+ * - Explicit tappable "Menu" pill opens/closes the quick controls directly on the companion screen.
  */
 final class SecondScreenPresentation extends Presentation {
     private final InGameMenuOverlay.Actions actions;
+    private TextView modeLabel;
     private TextView statusPill;
+    private TextView menuPill;
     private TextView fpsBig;
     private TextView frametimeText;
+    private TextView latencyText;
     private TextView usageText;
     private TextView powerText;
     private TextView minimalHint;
@@ -41,6 +45,7 @@ final class SecondScreenPresentation extends Presentation {
     private LinearLayout menuCard;
     private LinearLayout menuContainer;
     private boolean menuExpanded = false;
+    private float lastScreenRate = -1f;
 
     SecondScreenPresentation(Context outerContext, Display display, InGameMenuOverlay.Actions actions) {
         super(outerContext, display);
@@ -48,8 +53,8 @@ final class SecondScreenPresentation extends Presentation {
     }
 
     /**
-     * Finds the first valid, non-default, non-private secondary presentation display
-     * (e.g. AYN Thor bottom 1080x1240 panel). Returns null on single-screen devices.
+     * Finds the first valid, non-default, non-private secondary presentation display.
+     * Returns null on single-screen devices.
      */
     static Display findSecondaryDisplay(Context context) {
         DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
@@ -86,21 +91,20 @@ final class SecondScreenPresentation extends Presentation {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.BLACK);
         int pad = dp(20);
-        root.setPadding(pad, dp(18), pad, dp(18));
+        root.setPadding(pad, dp(16), pad, dp(18));
 
-        // Header bar
+        // Header bar: glanceable active mode + FG status pill + explicit Menu pill (no static branding)
         LinearLayout header = new LinearLayout(getContext());
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(0, 0, 0, dp(12));
 
-        TextView brand = new TextView(getContext());
-        brand.setText("FH2 RECOMPILED  ·  THOR EDITION");
-        brand.setTextColor(Menu.ACCENT_TEXT);
-        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        brand.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD_ITALIC));
-        brand.setLetterSpacing(0.05f);
-        header.addView(brand, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        modeLabel = new TextView(getContext());
+        modeLabel.setTextColor(0xFF9A9AA6);
+        modeLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        modeLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        modeLabel.setLetterSpacing(0.06f);
+        header.addView(modeLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         statusPill = new TextView(getContext());
         statusPill.setTextColor(Color.WHITE);
@@ -108,20 +112,37 @@ final class SecondScreenPresentation extends Presentation {
         statusPill.setTypeface(Typeface.DEFAULT_BOLD);
         statusPill.setPadding(dp(10), dp(4), dp(10), dp(4));
         GradientDrawable pillBg = new GradientDrawable();
-        pillBg.setColor(0xFF1E1E24);
+        pillBg.setColor(0xFF16161C);
         pillBg.setCornerRadius(dp(10));
         pillBg.setStroke(dp(1), 0x44E6007E);
         statusPill.setBackground(pillBg);
         header.addView(statusPill);
+
+        menuPill = new TextView(getContext());
+        menuPill.setText(tr(R.string.second_screen_menu_btn));
+        menuPill.setTextColor(Color.WHITE);
+        menuPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        menuPill.setTypeface(Typeface.DEFAULT_BOLD);
+        menuPill.setPadding(dp(12), dp(4), dp(12), dp(4));
+        GradientDrawable menuPillBg = new GradientDrawable();
+        menuPillBg.setColor(0xFF23232C);
+        menuPillBg.setCornerRadius(dp(10));
+        menuPillBg.setStroke(dp(1), 0x55FFFFFF);
+        menuPill.setBackground(menuPillBg);
+        menuPill.setOnClickListener(v -> setMenuExpanded(!menuExpanded));
+        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mp.leftMargin = dp(8);
+        header.addView(menuPill, mp);
         root.addView(header);
 
-        // Minimal dim hint (when Overlay Mode = Off and menu collapsed)
+        // Minimal burn-in-safe dim hint (when Overlay Mode = Off and menu collapsed)
         minimalHint = new TextView(getContext());
-        minimalHint.setText("Top screen unobstructed\nTap here or press Back for quick menu");
-        minimalHint.setTextColor(0xFF4A4A54);
+        minimalHint.setText(tr(R.string.second_screen_tap_hint));
+        minimalHint.setTextColor(0xFF42424C);
         minimalHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         minimalHint.setGravity(Gravity.CENTER);
-        minimalHint.setPadding(dp(16), dp(28), dp(16), dp(28));
+        minimalHint.setPadding(dp(16), dp(36), dp(16), dp(36));
         minimalHint.setOnClickListener(v -> setMenuExpanded(true));
         root.addView(minimalHint);
 
@@ -155,9 +176,18 @@ final class SecondScreenPresentation extends Presentation {
         fpsRow.addView(frametimeText);
         telemetryCard.addView(fpsRow);
 
+        latencyText = new TextView(getContext());
+        latencyText.setTextColor(0xFF7DD3FC);
+        latencyText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        latencyText.setTypeface(Typeface.MONOSPACE);
+        latencyText.setPadding(0, dp(4), 0, 0);
+        latencyText.setVisibility(View.GONE);
+        telemetryCard.addView(latencyText);
+
         graphView = new FrametimeGraphView(getContext());
+        graphView.setDualMode(GameOptions.isPacedTelemetry(getContext()));
         LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(120));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(126));
         gp.topMargin = dp(10);
         telemetryCard.addView(graphView, gp);
 
@@ -218,7 +248,15 @@ final class SecondScreenPresentation extends Presentation {
         if (telemetryCard == null || menuCard == null) return;
         String mode = actions.getOverlayMode();
         boolean fg = actions.isFrameGenEnabled();
-        statusPill.setText(fg ? "FG " + actions.getFrameGenMultiplier() + "\u00D7" : "NATIVE");
+        int mult = actions.getFrameGenMultiplier();
+        updateStatusPill(fg, mult, lastScreenRate);
+
+        String modeText;
+        if (GameOptions.OVERLAY_PERF.equals(mode)) modeText = tr(R.string.overlay_mode_perf).toUpperCase(Locale.getDefault());
+        else if (GameOptions.OVERLAY_GRAPH.equals(mode)) modeText = tr(R.string.overlay_mode_graph).toUpperCase(Locale.getDefault());
+        else if (GameOptions.OVERLAY_FPS.equals(mode)) modeText = tr(R.string.overlay_mode_fps).toUpperCase(Locale.getDefault());
+        else modeText = tr(R.string.second_screen_mode_idle).toUpperCase(Locale.getDefault());
+        modeLabel.setText(modeText);
 
         boolean isOff = GameOptions.OVERLAY_OFF.equals(mode);
         boolean showGraph = GameOptions.OVERLAY_GRAPH.equals(mode) || GameOptions.OVERLAY_PERF.equals(mode);
@@ -226,10 +264,15 @@ final class SecondScreenPresentation extends Presentation {
 
         minimalHint.setVisibility(isOff && !menuExpanded ? View.VISIBLE : View.GONE);
         telemetryCard.setVisibility(isOff ? View.GONE : View.VISIBLE);
+        graphView.setDualMode(GameOptions.isPacedTelemetry(getContext()));
         graphView.setVisibility(showGraph ? View.VISIBLE : View.GONE);
         usageText.setVisibility(showPerf ? View.VISIBLE : View.GONE);
         powerText.setVisibility(showPerf ? View.VISIBLE : View.GONE);
+        if (!fg) {
+            latencyText.setVisibility(View.GONE);
+        }
 
+        menuPill.setText(menuExpanded ? tr(R.string.close) : tr(R.string.second_screen_menu_btn));
         if (menuExpanded) {
             menuCard.setVisibility(View.VISIBLE);
             InGameMenuOverlay.populateControls(getContext(), menuContainer, actions, null, false);
@@ -238,24 +281,53 @@ final class SecondScreenPresentation extends Presentation {
         }
     }
 
-    void updateFps(float fps, float ms, float screenRate) {
+    private void updateStatusPill(boolean fg, int mult, float screenRate) {
+        if (statusPill == null) return;
+        if (!fg) {
+            statusPill.setText(tr(R.string.second_screen_fg_off));
+        } else if (screenRate >= 1f) {
+            statusPill.setText(String.format(Locale.ROOT, "FG %d\u00D7 \u00B7 %.0f Hz", mult, screenRate));
+        } else {
+            statusPill.setText("FG " + mult + "\u00D7");
+        }
+    }
+
+    void updateFps(float fps, float ms, float screenRate, float holdMs, float fgGpuMs) {
         if (fpsBig == null) return;
+        lastScreenRate = screenRate;
+        boolean fg = actions.isFrameGenEnabled();
+        int mult = actions.getFrameGenMultiplier();
+        updateStatusPill(fg, mult, screenRate);
+
         String mode = actions.getOverlayMode();
         if (GameOptions.OVERLAY_OFF.equals(mode)) return;
         if (fps < 0) {
             fpsBig.setText("-- FPS");
             frametimeText.setText("  -- ms");
+            latencyText.setVisibility(View.GONE);
             return;
         }
-        if (screenRate >= 0) {
-            fpsBig.setText(String.format(java.util.Locale.ROOT, "%.0f \u2192 %.0f", fps, screenRate));
+        if (fg && screenRate >= 0) {
+            fpsBig.setText(String.format(Locale.ROOT, "%.0f \u2192 %.0f", fps, screenRate));
         } else {
-            fpsBig.setText(String.format(java.util.Locale.ROOT, "%.0f FPS", fps));
+            fpsBig.setText(String.format(Locale.ROOT, "%.0f FPS", fps));
         }
-        frametimeText.setText(String.format(java.util.Locale.ROOT, "  %.1f ms", ms));
+        frametimeText.setText(String.format(Locale.ROOT, "  %.1f ms", ms));
+
+        if (fg && holdMs >= 0f) {
+            String lat = fgGpuMs >= 0f
+                    ? tr(R.string.fg_latency_hold_and_gpu, holdMs, fgGpuMs)
+                    : tr(R.string.fg_latency_hold_only, holdMs);
+            latencyText.setText(lat);
+            latencyText.setVisibility(View.VISIBLE);
+        } else {
+            latencyText.setVisibility(View.GONE);
+        }
+
         boolean showGraph = GameOptions.OVERLAY_GRAPH.equals(mode) || GameOptions.OVERLAY_PERF.equals(mode);
         if (graphView != null && showGraph && ms > 0f) {
-            graphView.addSample(ms);
+            float pacedMs = (fg && mult > 1) ? (ms / mult) : -1f;
+            graphView.addSample(ms, pacedMs);
         }
     }
 

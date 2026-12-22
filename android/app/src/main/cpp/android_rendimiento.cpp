@@ -244,12 +244,24 @@ extern "C" JNIEXPORT jfloat JNICALL Java_com_forzahorizon2_android_GameActivity_
 // game's frames. GameActivity turns it into a rate over its own interval.
 namespace rex::ui {
 extern std::atomic<uint64_t> g_presented_frames;
+extern std::atomic<float> g_frame_gen_hold_ms;
+extern std::atomic<float> g_frame_gen_gpu_ms;
 void SetFrameGenLive(bool enabled, int32_t multiplier);
 }  // namespace rex::ui
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_forzahorizon2_android_GameActivity_nativePresentedFrames(JNIEnv*,
                                                                                                     jclass) {
   return jlong(rex::ui::g_presented_frames.load(std::memory_order_relaxed));
+}
+
+extern "C" JNIEXPORT jfloat JNICALL Java_com_forzahorizon2_android_GameActivity_nativeFrameGenHoldMs(
+    JNIEnv*, jclass) {
+  return jfloat(rex::ui::g_frame_gen_hold_ms.load(std::memory_order_relaxed));
+}
+
+extern "C" JNIEXPORT jfloat JNICALL Java_com_forzahorizon2_android_GameActivity_nativeFrameGenGpuMs(
+    JNIEnv*, jclass) {
+  return jfloat(rex::ui::g_frame_gen_gpu_ms.load(std::memory_order_relaxed));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_forzahorizon2_android_GameActivity_nativeSetFrameGen(

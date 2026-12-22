@@ -11,6 +11,8 @@ import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import static com.forzahorizon2.android.AppLanguage.tr;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -189,74 +191,74 @@ final class LegacyImporter {
         panel.setPadding(pad, pad / 2, pad, pad / 2);
 
         TextView intro = new TextView(context);
-        intro.setText("Copies or links selected items from FH2 Recompiled without deleting any original files.");
+        intro.setText(tr(R.string.legacy_intro));
         intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         intro.setTextColor(0xFFB8B8C2);
         intro.setPadding(0, 0, 0, pad / 2);
         panel.addView(intro);
 
-        CheckBox cbGame = addCheckRow(context, panel, "Game (link in place)",
-                d.gamePath != null ? d.gamePath.getAbsolutePath() : "Not found in jogos/ForzaHorizon2",
+        CheckBox cbGame = addCheckRow(context, panel, tr(R.string.legacy_item_game),
+                d.gamePath != null ? d.gamePath.getAbsolutePath() : tr(R.string.legacy_item_game_missing),
                 d.gamePath != null);
 
-        CheckBox cbShaders = addCheckRow(context, panel, "Shaders (fh2_shaders.nfsp)",
+        CheckBox cbShaders = addCheckRow(context, panel, tr(R.string.legacy_item_shaders),
                 d.shaderFile != null ? d.shaderFile.getAbsolutePath() + " (" + AppStorageMover.formatBytes(d.shaderFile.length()) + ")"
-                        : "Not found — pick a backup folder",
+                        : tr(R.string.legacy_item_shaders_missing),
                 d.shaderFile != null);
 
-        CheckBox cbSave = addCheckRow(context, panel, "Game Save (profile + achievements)",
+        CheckBox cbSave = addCheckRow(context, panel, tr(R.string.legacy_item_save),
                 d.saveFolder != null
-                        ? (d.saveFromRoot ? "Root: " + d.saveFolder.getAbsolutePath()
+                        ? (d.saveFromRoot ? tr(R.string.legacy_root_prefix, d.saveFolder.getAbsolutePath())
                                 : d.saveFolder.getAbsolutePath() + " (" + AppStorageMover.formatBytes(d.saveBytes) + ")")
-                        : "Requires backup folder or root (Android private storage)",
+                        : tr(R.string.legacy_item_private_missing),
                 d.saveFolder != null);
 
-        CheckBox cbPipeline = addCheckRow(context, panel, "Shader Pipeline (nfsmw_nativo_pipelines.bin)",
+        CheckBox cbPipeline = addCheckRow(context, panel, tr(R.string.legacy_item_pipeline),
                 d.pipelineFile != null
-                        ? (d.pipelineFromRoot ? "Root: " + d.pipelineFile.getAbsolutePath()
+                        ? (d.pipelineFromRoot ? tr(R.string.legacy_root_prefix, d.pipelineFile.getAbsolutePath())
                                 : d.pipelineFile.getAbsolutePath() + " (" + AppStorageMover.formatBytes(d.pipelineBytes) + ")")
-                        + "\nNote: only compatible with the same GPU & driver."
-                        : "Requires backup folder or root (Android private storage)",
+                        + "\n" + tr(R.string.legacy_item_pipeline_note)
+                        : tr(R.string.legacy_item_private_missing),
                 d.pipelineFile != null);
 
-        CheckBox cbLogs = addCheckRow(context, panel, "Logs (.log / _uso.log)",
+        CheckBox cbLogs = addCheckRow(context, panel, tr(R.string.legacy_item_logs),
                 d.logsFolder != null ? d.logsFolder.getAbsolutePath() + " (" + AppStorageMover.formatBytes(d.logsBytes) + ")"
-                        : "No previous logs found",
+                        : tr(R.string.legacy_item_logs_missing),
                 d.logsFolder != null);
 
         AlertDialog.Builder builder = new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Import from FH2 Recompiled")
+                .setTitle(tr(R.string.legacy_title))
                 .setView(panel)
-                .setPositiveButton("Import Selected", (dialog, which) -> {
+                .setPositiveButton(tr(R.string.legacy_import_selected), (dialog, which) -> {
                     boolean wantGame = cbGame.isChecked() && d.gamePath != null;
                     boolean wantShaders = cbShaders.isChecked() && d.shaderFile != null;
                     boolean wantSave = cbSave.isChecked() && d.saveFolder != null;
                     boolean wantPipeline = cbPipeline.isChecked() && d.pipelineFile != null;
                     boolean wantLogs = cbLogs.isChecked() && d.logsFolder != null;
                     if (!wantGame && !wantShaders && !wantSave && !wantPipeline && !wantLogs) {
-                        callback.onComplete("Nothing selected to import.");
+                        callback.onComplete(tr(R.string.legacy_nothing_selected));
                         return;
                     }
                     if (wantSave && SaveTransfer.hasSave(AppPaths.userRoot(context))) {
                         new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                                .setTitle("Overwrite existing saves?")
-                                .setMessage("This Thor Edition install already has save data. Overwrite it with the imported save?")
-                                .setPositiveButton("Overwrite", (d2, w2) ->
+                                .setTitle(tr(R.string.legacy_overwrite_title))
+                                .setMessage(tr(R.string.legacy_overwrite_message))
+                                .setPositiveButton(tr(R.string.legacy_overwrite_yes), (d2, w2) ->
                                         executeImport(context, d, wantGame, wantShaders, true, wantPipeline, wantLogs, callback))
-                                .setNegativeButton("Skip Saves", (d2, w2) ->
+                                .setNegativeButton(tr(R.string.legacy_overwrite_skip), (d2, w2) ->
                                         executeImport(context, d, wantGame, wantShaders, false, wantPipeline, wantLogs, callback))
                                 .show();
                         return;
                     }
                     executeImport(context, d, wantGame, wantShaders, wantSave, wantPipeline, wantLogs, callback);
                 })
-                .setNeutralButton("Pick Backup Folder", (dialog, which) -> callback.onPickBackupFolder())
-                .setNegativeButton("Cancel", null);
+                .setNeutralButton(tr(R.string.legacy_pick_backup), (dialog, which) -> callback.onPickBackupFolder())
+                .setNegativeButton(tr(R.string.cancel), null);
 
         if (!tryRoot && d.rootAvailable && (d.saveFolder == null || d.pipelineFile == null)) {
-            builder.setTitle("Import from FH2 Recompiled (Root Detected)");
+            builder.setTitle(tr(R.string.legacy_title_root));
             TextView rootNote = new TextView(context);
-            rootNote.setText("Tip: root (su) detected. To read private upstream saves/pipeline cache directly, re-open with root access.");
+            rootNote.setText(tr(R.string.legacy_root_tip));
             rootNote.setTextColor(Menu.AMBER);
             rootNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             rootNote.setPadding(0, pad / 3, 0, 0);
@@ -300,11 +302,11 @@ final class LegacyImporter {
                     GameOptions.setCommit(context, GameOptions.GAME_FOLDER, d.gamePath.getAbsolutePath());
                     GameOptions.setCommit(context, GameOptions.GAME_ISO, "");
                 }
-                done.add("Game linked");
+                done.add(tr(R.string.legacy_done_game));
             }
             if (wantShaders && d.shaderFile != null) {
                 GameOptions.setCommit(context, GameOptions.SHADER_PATH, d.shaderFile.getAbsolutePath());
-                done.add("Shaders linked");
+                done.add(tr(R.string.legacy_done_shaders));
             }
             if (wantSave && d.saveFolder != null) {
                 try {
@@ -317,10 +319,10 @@ final class LegacyImporter {
                             AppStorageMover.copyAndVerifyFile(toml, new File(AppPaths.userRoot(context), "fh2.toml"));
                         }
                     }
-                    done.add("Saves imported");
+                    done.add(tr(R.string.legacy_done_saves));
                 } catch (Exception e) {
                     Log.w(TAG, "Save import failed", e);
-                    errors.add("Saves: " + e.getMessage());
+                    errors.add(tr(R.string.legacy_err_saves, e.getMessage()));
                 }
             }
             if (wantPipeline && d.pipelineFile != null) {
@@ -331,10 +333,10 @@ final class LegacyImporter {
                     } else {
                         AppStorageMover.copyAndVerifyFile(d.pipelineFile, dst);
                     }
-                    done.add("Shader pipeline imported");
+                    done.add(tr(R.string.legacy_done_pipeline));
                 } catch (Exception e) {
                     Log.w(TAG, "Pipeline import failed", e);
-                    errors.add("Pipeline: " + e.getMessage());
+                    errors.add(tr(R.string.legacy_err_pipeline, e.getMessage()));
                 }
             }
             if (wantLogs && d.logsFolder != null) {
@@ -352,18 +354,18 @@ final class LegacyImporter {
                             }
                         }
                     }
-                    done.add(count > 0 ? "Logs imported (" + count + ")" : "Logs already in place");
+                    done.add(count > 0 ? tr(R.string.legacy_done_logs, count) : tr(R.string.legacy_done_logs_same));
                 } catch (Exception e) {
-                    errors.add("Logs: " + e.getMessage());
+                    errors.add(tr(R.string.legacy_err_logs, e.getMessage()));
                 }
             }
             StringBuilder summary = new StringBuilder();
             if (!done.isEmpty()) summary.append(String.join(" · ", done));
             if (!errors.isEmpty()) {
                 if (summary.length() > 0) summary.append("\n");
-                summary.append("Errors: ").append(String.join("; ", errors));
+                summary.append(tr(R.string.legacy_errors, String.join("; ", errors)));
             }
-            String text = summary.length() > 0 ? summary.toString() : "Nothing imported.";
+            String text = summary.length() > 0 ? summary.toString() : tr(R.string.legacy_nothing_imported);
             main.post(() -> callback.onComplete(text));
         }, "fh2 legacy import").start();
     }

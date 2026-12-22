@@ -77,6 +77,10 @@ extern std::atomic<uint64_t> g_presented_frames;
 extern std::atomic<int32_t> g_frame_gen_enabled_live;
 extern std::atomic<int32_t> g_frame_gen_multiplier_live;
 extern std::atomic<uint32_t> g_frame_gen_generation;
+// Live post-FG telemetry read by the Android overlay (-1 = unavailable / FG off).
+extern std::atomic<float> g_frame_gen_hold_ms;
+extern std::atomic<float> g_frame_gen_gpu_ms;
+extern std::atomic<int32_t> g_frame_gen_active_mult;
 bool IsFrameGenEnabledLive();
 int32_t GetFrameGenMultiplierLive();
 void SetFrameGenLive(bool enabled, int32_t multiplier);
@@ -1128,7 +1132,10 @@ class Presenter {
   uint64_t frame_gen_log_counter_ = 0;
   uint32_t frame_gen_seen_generation_ = 0;
   int32_t frame_gen_seen_multiplier_ = 0;
-  // The pace that came out (PaintFromPaintThread), for the log: [0] middle -> real, [1] real -> next middle.
+  // The pace that came out (PaintFromPaintThread), for the log:
+  // [0] per-output step spacing across every intermediate and real frame,
+  // [1] real -> first intermediate of the next guest frame,
+  // [2] true hold latency (arrival -> real_done).
   struct FrameGenPace {
     double sum = 0.0;
     double min = 1e9;
@@ -1142,8 +1149,9 @@ class Presenter {
     }
     double Mean() const { return count ? sum / double(count) : 0.0; }
   };
-  FrameGenPace frame_gen_pace_[2];
+  FrameGenPace frame_gen_pace_[3];
   std::chrono::steady_clock::time_point frame_gen_last_real_done_{};
+  std::chrono::steady_clock::time_point frame_gen_last_output_done_{};
   // Modifiable only by the UI thread, can be read by the thread that's
   // painting.
   uint32_t surface_width_in_paint_connection_ = 0;

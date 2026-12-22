@@ -1447,7 +1447,10 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
         return SurfacePaintConnectResult::kFailureSurfaceUnusable;
     }
     if (vulkan_surface_create_result != VK_SUCCESS) {
-      REXLOG_ERROR("VulkanPresenter: Failed to create a Vulkan surface");
+      if (BucleReconexionRegistra()) {
+        REXLOG_ERROR("VulkanPresenter: Failed to create a Vulkan surface (VkResult {})",
+                     int32_t(vulkan_surface_create_result));
+      }
       return SurfacePaintConnectResult::kFailure;
     }
     bool surface_unusable;

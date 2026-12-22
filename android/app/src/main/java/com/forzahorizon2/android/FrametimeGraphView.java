@@ -10,27 +10,35 @@ import android.view.View;
 
 import java.util.Locale;
 
+import static com.forzahorizon2.android.AppLanguage.tr;
+
 /**
- * Lightweight 120-frame frametime sparkline View with 30 FPS (33.3 ms) and 60 FPS (16.7 ms)
- * reference lines and min/avg/max summary text. Used both in the top-left HUD overlay and
- * expanded on the AYN Thor secondary OLED screen.
+ * Lightweight 120-frame frametime sparkline View with 30 FPS (33.3 ms), 60 FPS (16.7 ms),
+ * and 120 FPS (8.3 ms) reference lines, optional dual-line paced output interval (T / M)
+ * when Frame Generation is active, and min/avg/max or Guest/Paced legend text.
  */
 final class FrametimeGraphView extends View {
     private static final int CAPACITY = 120;
-    private static final float MAX_MS = 50.0f;  // 20 FPS ceiling for crisp 16.7/33.3 ms spacing
+    private static final float MAX_MS = 50.0f;  // 20 FPS ceiling for crisp 8.3/16.7/33.3 ms spacing
 
     private final float[] samples = new float[CAPACITY];
+    private final float[] pacedSamples = new float[CAPACITY];
     private int head = 0;
     private int count = 0;
+    private boolean dualMode = false;
+    private float latestGuestMs = -1f;
+    private float latestPacedMs = -1f;
 
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint refLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint refTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pacedLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint statsPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path linePath = new Path();
     private final Path fillPath = new Path();
+    private final Path pacedPath = new Path();
 
     FrametimeGraphView(Context context) {
         super(context);
@@ -55,16 +63,38 @@ final class FrametimeGraphView extends View {
         fillPaint.setColor(0x33E6007E);
         fillPaint.setStyle(Paint.Style.FILL);
 
+        pacedLinePaint.setColor(0xFF38BDF8);  // crisp cyan contrasting magenta
+        pacedLinePaint.setStrokeWidth(Math.max(1.4f, 1.4f * d));
+        pacedLinePaint.setStyle(Paint.Style.STROKE);
+        pacedLinePaint.setStrokeJoin(Paint.Join.ROUND);
+
         statsPaint.setColor(0xEEFFFFFF);
         statsPaint.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
         statsPaint.setTextSize(9.5f * d);
     }
 
+    void setDualMode(boolean enabled) {
+        if (this.dualMode != enabled) {
+            this.dualMode = enabled;
+            postInvalidate();
+        }
+    }
+
     void addSample(float ms) {
-        if (ms <= 0f || Float.isNaN(ms) || Float.isInfinite(ms)) {
+        addSample(ms, -1f);
+    }
+
+    void addSample(float guestMs, float pacedMs) {
+        if (guestMs <= 0f || Float.isNaN(guestMs) || Float.isInfinite(guestMs)) {
             return;
         }
-        samples[head] = Math.min(200f, ms);
+        float clampedGuest = Math.min(200f, guestMs);
+        float clampedPaced = (pacedMs > 0f && !Float.isNaN(pacedMs) && !Float.isInfinite(pacedMs))
+                ? Math.min(200f, pacedMs) : -1f;
+        samples[head] = clampedGuest;
+        pacedSamples[head] = clampedPaced;
+        latestGuestMs = clampedGuest;
+        latestPacedMs = clampedPaced;
         head = (head + 1) % CAPACITY;
         if (count < CAPACITY) count++;
         postInvalidate();
@@ -73,6 +103,8 @@ final class FrametimeGraphView extends View {
     void clear() {
         head = 0;
         count = 0;
+        latestGuestMs = -1f;
+        latestPacedMs = -1f;
         postInvalidate();
     }
 
@@ -94,7 +126,10 @@ final class FrametimeGraphView extends View {
         float gw = Math.max(1f, w - padLeft - padRight);
         float gh = Math.max(1f, h - padTop - padBottom);
 
-        // Reference lines: 60 FPS (16.67 ms) and 30 FPS (33.33 ms)
+        // Reference lines: 120 FPS (8.33 ms, when dualMode), 60 FPS (16.67 ms), and 30 FPS (33.33 ms)
+        if (dualMode && latestPacedMs > 0f) {
+            drawRefLine(canvas, 8.33f, "120", padLeft, padTop, gw, gh, d);
+        }
         drawRefLine(canvas, 16.67f, "60", padLeft, padTop, gw, gh, d);
         drawRefLine(canvas, 33.33f, "30", padLeft, padTop, gw, gh, d);
 
@@ -109,6 +144,9 @@ final class FrametimeGraphView extends View {
 
         linePath.reset();
         fillPath.reset();
+        pacedPath.reset();
+        boolean pacedStarted = false;
+        int pacedPoints = 0;
 
         int start = (head - count + CAPACITY) % CAPACITY;
         float stepX = CAPACITY > 1 ? gw / (CAPACITY - 1) : gw;
@@ -117,7 +155,8 @@ final class FrametimeGraphView extends View {
         float lastX = 0f;
 
         for (int i = 0; i < count; i++) {
-            float v = samples[(start + i) % CAPACITY];
+            int idx = (start + i) % CAPACITY;
+            float v = samples[idx];
             min = Math.min(min, v);
             max = Math.max(max, v);
             sum += v;
@@ -135,6 +174,23 @@ final class FrametimeGraphView extends View {
                 fillPath.lineTo(x, y);
             }
             lastX = x;
+
+            if (dualMode) {
+                float pv = pacedSamples[idx];
+                if (pv > 0f) {
+                    float pNorm = Math.max(0f, Math.min(1f, pv / MAX_MS));
+                    float py = padTop + gh * (1f - pNorm);
+                    if (!pacedStarted) {
+                        pacedPath.moveTo(x, py);
+                        pacedStarted = true;
+                    } else {
+                        pacedPath.lineTo(x, py);
+                    }
+                    pacedPoints++;
+                } else {
+                    pacedStarted = false;
+                }
+            }
         }
         if (count > 1) {
             fillPath.lineTo(lastX, padTop + gh);
@@ -143,9 +199,17 @@ final class FrametimeGraphView extends View {
             canvas.drawPath(fillPath, fillPaint);
             canvas.drawPath(linePath, linePaint);
         }
+        if (dualMode && pacedPoints > 1) {
+            canvas.drawPath(pacedPath, pacedLinePaint);
+        }
 
-        float avg = sum / count;
-        String stats = String.format(Locale.ROOT, "min %.1f  avg %.1f  max %.1f ms", min, avg, max);
+        String stats;
+        if (dualMode && latestPacedMs > 0f && latestGuestMs > 0f) {
+            stats = tr(R.string.graph_legend_paced, latestGuestMs, latestPacedMs);
+        } else {
+            float avg = sum / count;
+            stats = String.format(Locale.ROOT, "min %.1f  avg %.1f  max %.1f ms", min, avg, max);
+        }
         canvas.drawText(stats, padLeft + 2f * d, 11f * d, statsPaint);
     }
 
@@ -154,6 +218,7 @@ final class FrametimeGraphView extends View {
         float norm = Math.max(0f, Math.min(1f, targetMs / MAX_MS));
         float y = padTop + gh * (1f - norm);
         canvas.drawLine(padLeft, y, padLeft + gw, y, refLinePaint);
-        canvas.drawText(label, padLeft + gw - 15f * d, y - 2f * d, refTextPaint);
+        float labelWidth = refTextPaint.measureText(label);
+        canvas.drawText(label, padLeft + gw - labelWidth - 2f * d, y - 2f * d, refTextPaint);
     }
 }

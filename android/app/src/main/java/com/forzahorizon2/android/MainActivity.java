@@ -36,6 +36,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.pm.ShortcutInfoCompat;
+import androidx.core.content.pm.ShortcutManagerCompat;
+import androidx.core.graphics.drawable.IconCompat;
 import androidx.documentfile.provider.DocumentFile;
 
 import static com.forzahorizon2.android.AppLanguage.tr;
@@ -109,6 +112,7 @@ public final class MainActivity extends AppCompatActivity {
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
         setContentView(buildScreen(state == null ? HOME : state.getInt(STATE_PAGE, HOME)));
         prepareGameFolder();
+        if (handleDirectLaunch(getIntent())) return;
         startBenchIfAsked(getIntent());
         maybePromptLegacyImport();
     }
@@ -116,7 +120,46 @@ public final class MainActivity extends AppCompatActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (handleDirectLaunch(intent)) return;
         startBenchIfAsked(intent);
+    }
+
+    private boolean handleDirectLaunch(Intent intent) {
+        if (intent == null) return false;
+        boolean direct = intent.getBooleanExtra("fh2.direct_launch", false)
+                || LaunchGameActivity.ACTION_LAUNCH_GAME.equals(intent.getAction());
+        if (!direct) return false;
+        intent.removeExtra("fh2.direct_launch");
+        if (hasStorageAccess() && (GameIso.chosen(this) != null || isValidGameFolder(resolvedGameRoot(this)))) {
+            Diagnostics.recordLaunch(this);
+            Intent game = new Intent(this, GameActivity.class);
+            game.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            startActivity(game);
+            finish();
+            return true;
+        }
+        toast(tr(R.string.shortcut_needs_game));
+        return false;
+    }
+
+    private void requestHomeShortcut() {
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(this)) {
+            toast(tr(R.string.shortcut_unsupported));
+            return;
+        }
+        Intent launch = new Intent(this, LaunchGameActivity.class);
+        launch.setAction(LaunchGameActivity.ACTION_LAUNCH_GAME);
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        ShortcutInfoCompat shortcut = new ShortcutInfoCompat.Builder(this, "fh2_direct_play")
+                .setShortLabel(tr(R.string.shortcut_label))
+                .setLongLabel(tr(R.string.shortcut_label))
+                .setIcon(IconCompat.createWithResource(this, R.mipmap.ic_launcher))
+                .setIntent(launch)
+                .build();
+        boolean ok = ShortcutManagerCompat.requestPinShortcut(this, shortcut, null);
+        toast(tr(ok ? R.string.shortcut_requested : R.string.shortcut_unsupported));
     }
 
     // Test bench from adb, without touching the screen (adapted from NFSMW-Recompiled-Mobile):
@@ -174,10 +217,10 @@ public final class MainActivity extends AppCompatActivity {
         }
         prefs.edit().putBoolean("legacy_prompt_shown", true).apply();
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Import from FH2 Recompiled?")
-                .setMessage("Existing FH2 Recompiled files were detected on shared storage. Would you like to import them into Thor Edition? Original files will never be deleted.")
-                .setPositiveButton("Review & Import", (dialog, which) -> openLegacyImporter(null))
-                .setNegativeButton("Not Now", null)
+                .setTitle(tr(R.string.legacy_prompt_title))
+                .setMessage(tr(R.string.legacy_prompt_message))
+                .setPositiveButton(tr(R.string.legacy_prompt_review), (dialog, which) -> openLegacyImporter(null))
+                .setNegativeButton(tr(R.string.legacy_prompt_later), null)
                 .show();
     }
 
@@ -225,8 +268,8 @@ public final class MainActivity extends AppCompatActivity {
             synced = true;
         }
         if (synced && ui != null) {
-            rebuildPage(DISPLAY);
-            rebuildPage(GRAPHICS);
+            rebuildPage(SCREENS);
+            rebuildPage(PERFORMANCE);
         }
         if (intent.getBooleanExtra("fh2.restart_game", false)) {
             intent.removeExtra("fh2.restart_game");
@@ -290,12 +333,12 @@ public final class MainActivity extends AppCompatActivity {
     // it are the chosen renderer's own, so the emulated and the native ones never mix. Every text is in the app's
     // three languages (AppLanguage.tr); changing the language builds the screen again.
 
-    private static final int ACHIEVEMENTS = 0, GAME = 1, LANGUAGE = 2, DISPLAY = 3, GRAPHICS = 4, PERFORMANCE = 5,
-            SOUND = 6, ABOUT = 7;
+    private static final int GRAPHICS = 0, PERFORMANCE = 1, SCREENS = 2, CONTROLS_AUDIO = 3,
+            GAME = 4, ACHIEVEMENTS = 5, LANGUAGE = 6, ABOUT = 7;
     private static final int HOME = 8;  // not in the sidebar's list: its name at the top opens it
-    private static final int[] PAGE_ICONS = {R.drawable.ic_menu_conquistas, R.drawable.ic_menu_jogo,
-            R.drawable.ic_menu_idioma, R.drawable.ic_menu_tela, R.drawable.ic_menu_graficos,
-            R.drawable.ic_menu_desempenho, R.drawable.ic_menu_outros, R.drawable.ic_menu_sobre};
+    private static final int[] PAGE_ICONS = {R.drawable.ic_menu_graficos, R.drawable.ic_menu_desempenho,
+            R.drawable.ic_menu_tela, R.drawable.ic_menu_outros, R.drawable.ic_menu_jogo,
+            R.drawable.ic_menu_conquistas, R.drawable.ic_menu_idioma, R.drawable.ic_menu_sobre};
     private static final String STATE_PAGE = "page";
 
     private Menu ui;
@@ -306,6 +349,7 @@ public final class MainActivity extends AppCompatActivity {
     private TextView playStatus;
     private View playDot;
     private boolean gameReady;
+    private boolean advancedExpanded = false;
     private LinearLayout rendererOptions;
     private TextView rendererNote;
     private Boolean shadersFound;  // what the native renderer's requirement row shows; null before it is built
@@ -321,12 +365,12 @@ public final class MainActivity extends AppCompatActivity {
     private static String pageName(int page) {
         switch (page) {
             case GRAPHICS: return tr(R.string.graphics);
-            case DISPLAY: return tr(R.string.display);
             case PERFORMANCE: return tr(R.string.performance);
-            case SOUND: return tr(R.string.others);
+            case SCREENS: return tr(R.string.page_screens_overlay);
+            case CONTROLS_AUDIO: return tr(R.string.others);
+            case GAME: return tr(R.string.game_and_saves);
             case ACHIEVEMENTS: return tr(R.string.achievements);
             case LANGUAGE: return tr(R.string.language);
-            case GAME: return tr(R.string.game_and_saves);
             default: return tr(R.string.about);
         }
     }
@@ -380,15 +424,16 @@ public final class MainActivity extends AppCompatActivity {
         brand.addView(logo, new LinearLayout.LayoutParams(dp(42), dp(42)));
         LinearLayout names = ui.column();
         names.setPadding(dp(12), 0, 0, 0);
-        SpannableStringBuilder title = new SpannableStringBuilder("FH2 THOR");
-        title.setSpan(new android.text.style.ForegroundColorSpan(Menu.ACCENT_TEXT), 4, title.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        TextView titleView = ui.text("", 16, Menu.PRIMARY, true);
-        titleView.setText(title);
+        TextView titleView = ui.text(tr(R.string.brand_title), 16, Menu.PRIMARY, true);
         titleView.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD_ITALIC));
         titleView.setLetterSpacing(0.02f);
         titleView.setSingleLine(true);
         names.addView(titleView);
+        TextView badgeView = ui.text(tr(R.string.brand_badge), 10, Menu.ACCENT_TEXT, true);
+        badgeView.setLetterSpacing(0.06f);
+        badgeView.setAllCaps(true);
+        badgeView.setSingleLine(true);
+        names.addView(badgeView);
         LinearLayout status = new LinearLayout(this);
         status.setOrientation(LinearLayout.HORIZONTAL);
         status.setGravity(Gravity.CENTER_VERTICAL);
@@ -655,6 +700,29 @@ public final class MainActivity extends AppCompatActivity {
         home.setClipChildren(false);
         cards.addView(homePlay, playParams);
 
+        LinearLayout shortcutCard = new LinearLayout(this);
+        shortcutCard.setOrientation(LinearLayout.HORIZONTAL);
+        shortcutCard.setGravity(Gravity.CENTER_VERTICAL);
+        shortcutCard.setPadding(dp(18), dp(8), dp(18), dp(8));
+        shortcutCard.setBackground(stroked(0x9917171B, 0x44FFFFFF, dp(12)));
+        LinearLayout shortcutText = ui.column();
+        TextView scTitle = ui.text(tr(R.string.add_home_shortcut), 13.5f, Menu.PRIMARY, true);
+        scTitle.setSingleLine(true);
+        shortcutText.addView(scTitle);
+        TextView scDesc = ui.text(tr(R.string.add_home_shortcut_desc), 11, 0xFFB4B4BC, false);
+        shortcutText.addView(scDesc);
+        shortcutCard.addView(shortcutText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView scArrow = ui.text("+", 18, Menu.ACCENT_TEXT, true);
+        scArrow.setPadding(dp(10), 0, 0, 0);
+        shortcutCard.addView(scArrow);
+        shortcutCard.setOnClickListener(v -> requestHomeShortcut());
+        Menu.pressable(shortcutCard);
+        LinearLayout.LayoutParams scParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        scParams.leftMargin = dp(24);
+        scParams.topMargin = dp(10);
+        cards.addView(shortcutCard, scParams);
+
         FrameLayout.LayoutParams cardsParams = new FrameLayout.LayoutParams(dp(340),
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
         cardsParams.setMargins(dp(24), dp(24), dp(24), dp(24));
@@ -792,12 +860,12 @@ public final class MainActivity extends AppCompatActivity {
     private ScrollView buildPage(int page) {
         switch (page) {
             case GRAPHICS: return graphicsPage();
-            case DISPLAY: return displayPage();
             case PERFORMANCE: return performancePage();
-            case SOUND: return soundPage();
+            case SCREENS: return screensOverlayPage();
+            case CONTROLS_AUDIO: return soundPage();
+            case GAME: return gamePage();
             case ACHIEVEMENTS: return achievementsPage();
             case LANGUAGE: return languagePage();
-            case GAME: return gamePage();
             default: return aboutPage();
         }
     }
@@ -864,11 +932,15 @@ public final class MainActivity extends AppCompatActivity {
             Menu.enter(rendererOptions);
             rebuildPage(PERFORMANCE);  // its rows follow the renderer too
         });
+        boolean hdrSupported = GameOptions.hdrCapabilities(this) != null;
+        boolean hdrRelative = hdrSupported && GameOptions.hdrRelative(this);
         return pageScroll(ui.pageTitle(pageName(GRAPHICS),
                         tr(R.string.pick_the_renderer_the_options_below)),
                 ui.header(tr(R.string.renderer)),
                 ui.group(ui.stackedRow(tr(R.string.how_the_game_is_drawn), null, renderer)),
                 rendererNote,
+                ui.header(tr(R.string.output_section)),
+                ui.group(resolutionRow(), stretchRow(), legacyStretchRow()),
                 rendererOptions,
                 ui.header(tr(R.string.world_detail)),
                 ui.group(
@@ -886,6 +958,27 @@ public final class MainActivity extends AppCompatActivity {
                         worldFactorRow(GameOptions.WORLD_CROWD, tr(R.string.world_crowd),
                                 tr(R.string.world_crowd_description))),
                 ui.footer(tr(R.string.world_detail_footer)),
+                hdrSupported ? ui.header(tr(R.string.hdr)) : null,
+                hdrSupported ? ui.group(ui.toggleRow(tr(R.string.hdr_output),
+                                tr(hdrRelative ? R.string.the_screen_s_hdr_mode_the_white
+                                        : R.string.the_screen_s_hdr_mode_with),
+                                GameOptions.flag(this, GameOptions.HDR),
+                                v -> GameOptions.flag(this, GameOptions.HDR, v)),
+                        hdrRelative ? null : ui.choiceRow(GameOptions.HDR_PAPER_WHITE, tr(R.string.hdr_white),
+                                tr(R.string.how_bright_white_menus_and_the),
+                                GameOptions.HDR_PAPER_WHITES, GameOptions.HDR_PAPER_WHITES),
+                        ui.choiceRow(GameOptions.HDR_HIGHLIGHTS, tr(R.string.hdr_highlights),
+                                tr(R.string.how_far_the_scene_s_brightest),
+                                new String[] {tr(R.string.off_masculine), tr(R.string.low), tr(R.string.medium),
+                                        tr(R.string.high)},
+                                GameOptions.HDR_HIGHLIGHT_LEVELS),
+                        hdrRelative ? null : ui.choiceRow(GameOptions.HDR_PEAK, tr(R.string.hdr_peak),
+                                tr(R.string.how_bright_the_highlights_may_get),
+                                new String[] {tr(R.string.hdr_peak_auto),
+                                        tr(R.string.hdr_peak_reported) + " (" +
+                                                Math.round(GameOptions.hdrCapabilities(this)[0]) + ")",
+                                        "1500"},
+                                GameOptions.HDR_PEAKS)) : null,
                 restoreDefaultsGroup());
     }
 
@@ -976,7 +1069,8 @@ public final class MainActivity extends AppCompatActivity {
                     GameFolderDiscovery.resolveShaderLibrary(this, GameIso.gameDataRoot(this), gameRoot());
             boolean library = shaderRes.found;
             shadersFound = library;
-            String shaderState = library ? (shaderRes.custom ? "Found (Custom)" : "Found (Auto)") : tr(R.string.missing_2);
+            String shaderState = library ? tr(shaderRes.custom ? R.string.status_custom : R.string.status_auto)
+                    : tr(R.string.status_missing);
             String shaderDesc = shaderRes.file != null ? shaderRes.file.getAbsolutePath()
                     : tr(R.string.fh2_shaders_nfsp_next_to_the, GAME_FOLDER_NAME);
             rendererOptions.addView(ui.header(tr(R.string.requirement)));
@@ -995,28 +1089,6 @@ public final class MainActivity extends AppCompatActivity {
                     fsrModeRow(),
                     sharpnessRow()));
             rendererOptions.addView(ui.footer(tr(R.string.msaa_2x_4x_draws_the_3d)));
-
-            rendererOptions.addView(ui.header(tr(R.string.native_performance)));
-            LinearLayout onePass = onePassRow(
-                    tr(R.string.without_msaa_the_scene_fits_whole),
-                    // B19: in 3 tiles the native renderer only shows the bottom one (black and grey bands above).
-                    tr(R.string.turned_off_it_breaks_the_game));
-            onePass.setVisibility(View.GONE);  // off breaks the native renderer: kept on, out of the player's way
-            LinearLayout performance = ui.group(fpsLimitRow(), frameGenRow(), frameGenMultiplierRow(), onePass,
-                    ui.toggleRow(tr(R.string.deferred_scene_copy),
-                            tr(R.string.experimental_the_copy_of_the_finished),
-                            GameOptions.flag(this, GameOptions.LAZY_COMPOSITE),
-                            v -> GameOptions.flag(this, GameOptions.LAZY_COMPOSITE, v)),
-                    ui.toggleRow("Dynamic state (EDS1-3)",
-                            "Auto-enabled on Adreno 7xx / Turnip: moves raster, depth, stencil and blend state to vkCmdSet* to cut unique pipelines >2.5\u00D7 and reduce per-draw CPU overhead. First launch after toggling rebuilds the pipeline cache.",
-                            GameOptions.flag(this, GameOptions.DYNAMIC_STATE),
-                            v -> GameOptions.flag(this, GameOptions.DYNAMIC_STATE, v)),
-                    ui.toggleRow(tr(R.string.step_pacing),
-                            tr(R.string.step_pacing_description),
-                            GameOptions.flag(this, GameOptions.STEP_PACING),
-                            v -> GameOptions.flag(this, GameOptions.STEP_PACING, v)));
-            Menu.refreshDividers(performance);
-            rendererOptions.addView(performance);
         } else {
             rendererOptions.addView(ui.header(tr(R.string.emulated_image)));
             LinearLayout image = ui.group();
@@ -1044,21 +1116,6 @@ public final class MainActivity extends AppCompatActivity {
             image.addView(sharpnessRow());
             showModes.run();
             rendererOptions.addView(image);
-
-            rendererOptions.addView(ui.header(tr(R.string.emulated_performance)));
-            rendererOptions.addView(ui.group(
-                    fpsLimitRow(),
-                    frameGenRow(),
-                    frameGenMultiplierRow(),
-                    onePassRow(tr(R.string.the_game_draws_the_scene_in)),
-                    ui.toggleRow(tr(R.string.direct_copies_to_textures),
-                            tr(R.string.experimental_when_the_game_copies_an),
-                            GameOptions.flag(this, GameOptions.RESOLVE_SHORTCUT),
-                            v -> GameOptions.flag(this, GameOptions.RESOLVE_SHORTCUT, v)),
-                    ui.toggleRow(tr(R.string.compile_shaders_in_the_background),
-                            tr(R.string.off_the_game_waits_for_each),
-                            GameOptions.flag(this, GameOptions.ASYNC_SHADERS),
-                            v -> GameOptions.flag(this, GameOptions.ASYNC_SHADERS, v))));
         }
         if (!SHOW_NOT_APPLIED) return;
         rendererOptions.addView(ui.header(tr(R.string.not_applied_yet)));
@@ -1092,11 +1149,11 @@ public final class MainActivity extends AppCompatActivity {
                 new String[] {"30", "60", "90", "120", "0"});
     }
 
-    // ZeroFG 1.3 MFG multiplier selector (2x / 3x / 4x). Default 2x.
+    // Frame Gen multiplier selector (2x / 3x / 4x). Default 2x.
     private LinearLayout frameGenMultiplierRow() {
         return ui.choiceRow(GameOptions.FRAME_GEN_MULTIPLIER,
-                "Frame Gen Multiplier",
-                "ZeroFG 1.3 multi-frame generation (2\u00D7 = 60 Hz, 3\u00D7 = 90 Hz, 4\u00D7 = 120 Hz at 30 FPS on Thor Pro). Reuses per-pair optical flow.",
+                tr(R.string.fg_multiplier_title),
+                tr(R.string.fg_multiplier_desc),
                 new String[] {"2\u00D7", "3\u00D7", "4\u00D7"},
                 new String[] {"2", "3", "4"});
     }
@@ -1340,70 +1397,61 @@ public final class MainActivity extends AppCompatActivity {
                 });
     }
 
-    private ScrollView displayPage() {
-        boolean hdrSupported = GameOptions.hdrCapabilities(this) != null;
-        // Relative HDR (Android 15+): the white follows the brightness slider, so there is no white to choose.
-        boolean hdrRelative = hdrSupported && GameOptions.hdrRelative(this);
-        return pageScroll(ui.pageTitle(pageName(DISPLAY),
-                        tr(R.string.the_final_image_and_what_shows)),
-                ui.header(tr(R.string.image)),
-                ui.group(resolutionRow(), stretchRow(), legacyStretchRow()),
-                ui.header(tr(R.string.presentation)),
-                ui.group(ui.choiceRow(GameOptions.PRESENT_MODE, tr(R.string.present_mode),
-                                tr(R.string.fifo_waits_for_the_screen_s),
-                                new String[] {"FIFO · vsync", "MAILBOX"}, new String[] {"fifo", "mailbox"}),
-                        ui.toggleRow(tr(R.string.adaptive_vblank),
-                                tr(R.string.a_frame_that_misses_the_vsync),
-                                GameOptions.flag(this, GameOptions.ADAPTIVE_VBLANK),
-                                v -> GameOptions.flag(this, GameOptions.ADAPTIVE_VBLANK, v))),
-                // Only where the display reports HDR10 (GameOptions.hdrCapabilities).
-                hdrSupported ? ui.header(tr(R.string.hdr)) : null,
-                hdrSupported ? ui.group(ui.toggleRow(tr(R.string.hdr_output),
-                                tr(hdrRelative ? R.string.the_screen_s_hdr_mode_the_white
-                                        : R.string.the_screen_s_hdr_mode_with),
-                                GameOptions.flag(this, GameOptions.HDR),
-                                v -> GameOptions.flag(this, GameOptions.HDR, v)),
-                        hdrRelative ? null : ui.choiceRow(GameOptions.HDR_PAPER_WHITE, tr(R.string.hdr_white),
-                                tr(R.string.how_bright_white_menus_and_the),
-                                GameOptions.HDR_PAPER_WHITES, GameOptions.HDR_PAPER_WHITES),
-                        ui.choiceRow(GameOptions.HDR_HIGHLIGHTS, tr(R.string.hdr_highlights),
-                                tr(R.string.how_far_the_scene_s_brightest),
-                                new String[] {tr(R.string.off_masculine), tr(R.string.low), tr(R.string.medium),
-                                        tr(R.string.high)},
-                                GameOptions.HDR_HIGHLIGHT_LEVELS),
-                        // HDR10's declared peak; the relative mode takes the display's own headroom instead.
-                        hdrRelative ? null : ui.choiceRow(GameOptions.HDR_PEAK, tr(R.string.hdr_peak),
-                                tr(R.string.how_bright_the_highlights_may_get),
-                                new String[] {tr(R.string.hdr_peak_auto),
-                                        tr(R.string.hdr_peak_reported) + " (" +
-                                                Math.round(GameOptions.hdrCapabilities(this)[0]) + ")",
-                                        "1500"},
-                                GameOptions.HDR_PEAKS)) : null,
+    private ScrollView screensOverlayPage() {
+        Display secondary = SecondScreenPresentation.findSecondaryDisplay(this);
+        LinearLayout companionRow;
+        if (secondary != null) {
+            companionRow = ui.toggleRow(tr(R.string.companion_screen),
+                    tr(R.string.companion_screen_desc, secondary.getName()),
+                    GameOptions.flag(this, GameOptions.USE_SECOND_SCREEN),
+                    v -> GameOptions.flagCommit(this, GameOptions.USE_SECOND_SCREEN, v));
+        } else {
+            companionRow = ui.statusRow(tr(R.string.companion_screen),
+                    tr(R.string.companion_screen_not_detected),
+                    Menu.TERTIARY, tr(R.string.status_not_detected));
+        }
+        LinearLayout swapRow = ui.toggleRow(tr(R.string.swap_screens),
+                tr(R.string.swap_screens_desc),
+                GameOptions.flag(this, GameOptions.SWAP_SCREENS),
+                v -> GameOptions.flagCommit(this, GameOptions.SWAP_SCREENS, v));
+        Menu.setRowEnabled(swapRow, secondary != null);
+
+        return pageScroll(ui.pageTitle(pageName(SCREENS),
+                        tr(R.string.page_screens_overlay_desc)),
+                ui.header(tr(R.string.dual_screen_section)),
+                ui.group(companionRow, swapRow),
                 ui.header(tr(R.string.overlay)),
-                ui.group(overlayModeRow(),
-                        secondScreenRow()));
+                ui.group(overlayModeRow(), telemetryStyleRow()),
+                ui.footer(tr(R.string.quick_menu_hint_footer)));
     }
 
     private LinearLayout overlayModeRow() {
-        String[] labels = {"Off", "FPS", "FPS & Graph", "Performance"};
+        String[] labels = {
+                tr(R.string.overlay_mode_off),
+                tr(R.string.overlay_mode_fps),
+                tr(R.string.overlay_mode_graph),
+                tr(R.string.overlay_mode_perf)
+        };
         String[] values = {GameOptions.OVERLAY_OFF, GameOptions.OVERLAY_FPS,
                 GameOptions.OVERLAY_GRAPH, GameOptions.OVERLAY_PERF};
         SegmentedControl control = new SegmentedControl(this, labels);
         control.choose(java.util.Arrays.asList(values).indexOf(GameOptions.overlayMode(this)), false);
         control.setOnChoice(index -> GameOptions.setOverlayMode(this, values[index], true));
-        return ui.stackedRow("In-game Overlay",
-                "Live-switchable via the Back quick menu. Performance shows FPS, Frametime, GPU %, CPU %, RAM, and Power Draw (W).",
+        return ui.stackedRow(tr(R.string.overlay_title),
+                tr(R.string.overlay_desc),
                 control);
     }
 
-    private LinearLayout secondScreenRow() {
-        Display secondary = SecondScreenPresentation.findSecondaryDisplay(this);
-        if (secondary == null) return null;
-        return ui.toggleRow("Use Second Screen",
-                "Shows telemetry and quick menu on the AYN Thor bottom panel (" + secondary.getName()
-                        + "), keeping the top game screen 100% unobstructed.",
-                GameOptions.flag(this, GameOptions.USE_SECOND_SCREEN),
-                v -> GameOptions.flagCommit(this, GameOptions.USE_SECOND_SCREEN, v));
+    private LinearLayout telemetryStyleRow() {
+        String[] labels = {tr(R.string.telemetry_guest), tr(R.string.telemetry_paced)};
+        String[] values = {GameOptions.TELEMETRY_GUEST, GameOptions.TELEMETRY_PACED};
+        SegmentedControl control = new SegmentedControl(this, labels);
+        int idx = GameOptions.TELEMETRY_GUEST.equals(GameOptions.telemetryStyle(this)) ? 0 : 1;
+        control.choose(idx, false);
+        control.setOnChoice(index -> GameOptions.setCommit(this, GameOptions.TELEMETRY_STYLE, values[index]));
+        return ui.stackedRow(tr(R.string.telemetry_style_title),
+                tr(R.string.telemetry_style_desc),
+                control);
     }
 
     // Display resolution: 480p and 720p only when the screen is bigger than them, plus the native one.
@@ -1437,8 +1485,22 @@ public final class MainActivity extends AppCompatActivity {
                          : tr(R.string.turnip_and_qualcomm_drivers_are_for);
         return pageScroll(ui.pageTitle(pageName(PERFORMANCE),
                         tr(R.string.the_processor_and_the_gpu_driver)),
+                ui.header(tr(R.string.frame_pacing_section)),
+                ui.group(
+                        fpsLimitRow(),
+                        frameGenRow(),
+                        frameGenMultiplierRow(),
+                        ui.choiceRow(GameOptions.PRESENT_MODE, tr(R.string.present_mode),
+                                tr(R.string.fifo_waits_for_the_screen_s),
+                                new String[] {"FIFO · vsync", "MAILBOX"}, new String[] {"fifo", "mailbox"}),
+                        ui.toggleRow(tr(R.string.adaptive_vblank),
+                                tr(R.string.a_frame_that_misses_the_vsync),
+                                GameOptions.flag(this, GameOptions.ADAPTIVE_VBLANK),
+                                v -> GameOptions.flag(this, GameOptions.ADAPTIVE_VBLANK, v))),
                 ui.header(tr(R.string.processor)),
                 ui.group(processorRows()),
+                ui.header(tr(R.string.advanced_section)),
+                advancedPerformanceGroup(),
                 ui.header(tr(R.string.gpu_driver)),
                 driverGroup(),
                 ui.footer(driverFooter),
@@ -1450,6 +1512,88 @@ public final class MainActivity extends AppCompatActivity {
                 restoreDefaultsGroup());
     }
 
+    private View advancedPerformanceGroup() {
+        boolean nativeRenderer = GameOptions.nativeRenderer(this);
+        LinearLayout body = ui.column();
+        body.setVisibility(advancedExpanded ? View.VISIBLE : View.GONE);
+        if (nativeRenderer) {
+            body.addView(ui.toggleRow(tr(R.string.deferred_scene_copy),
+                    tr(R.string.experimental_the_copy_of_the_finished),
+                    GameOptions.flag(this, GameOptions.LAZY_COMPOSITE),
+                    v -> GameOptions.flag(this, GameOptions.LAZY_COMPOSITE, v)));
+            body.addView(ui.toggleRow(tr(R.string.dynamic_vulkan_state),
+                    tr(R.string.dynamic_vulkan_state_desc),
+                    GameOptions.flag(this, GameOptions.DYNAMIC_STATE),
+                    v -> GameOptions.flag(this, GameOptions.DYNAMIC_STATE, v)));
+            body.addView(ui.toggleRow(tr(R.string.step_pacing),
+                    tr(R.string.step_pacing_description),
+                    GameOptions.flag(this, GameOptions.STEP_PACING),
+                    v -> GameOptions.flag(this, GameOptions.STEP_PACING, v)));
+        } else {
+            body.addView(onePassRow(tr(R.string.the_game_draws_the_scene_in)));
+            body.addView(ui.toggleRow(tr(R.string.direct_copies_to_textures),
+                    tr(R.string.experimental_when_the_game_copies_an),
+                    GameOptions.flag(this, GameOptions.RESOLVE_SHORTCUT),
+                    v -> GameOptions.flag(this, GameOptions.RESOLVE_SHORTCUT, v)));
+            body.addView(ui.toggleRow(tr(R.string.compile_shaders_in_the_background),
+                    tr(R.string.off_the_game_waits_for_each),
+                    GameOptions.flag(this, GameOptions.ASYNC_SHADERS),
+                    v -> GameOptions.flag(this, GameOptions.ASYNC_SHADERS, v)));
+        }
+        body.addView(ui.toggleRow(tr(R.string.present_thread),
+                tr(R.string.present_thread_desc),
+                GameOptions.flag(this, GameOptions.PRESENT_THREAD),
+                v -> GameOptions.flag(this, GameOptions.PRESENT_THREAD, v)));
+        if (nativeRenderer) {
+            body.addView(ui.toggleRow(tr(R.string.vertex_cache_across_frames),
+                    tr(R.string.reuses_the_vertices_the_game_has),
+                    GameOptions.flag(this, GameOptions.VERTEX_CACHE),
+                    v -> GameOptions.flag(this, GameOptions.VERTEX_CACHE, v)));
+            body.addView(ui.toggleRow(tr(R.string.index_cache_across_frames),
+                    tr(R.string.reuses_the_already_converted_indices_the),
+                    GameOptions.flag(this, GameOptions.INDEX_CACHE),
+                    v -> GameOptions.flag(this, GameOptions.INDEX_CACHE, v)));
+            body.addView(ui.toggleRow(tr(R.string.vertices_without_waiting_between_passes),
+                    tr(R.string.the_gpu_starts_a_pass_s),
+                    GameOptions.flag(this, GameOptions.VERTEX_NO_WAIT),
+                    v -> GameOptions.flag(this, GameOptions.VERTEX_NO_WAIT, v)));
+            body.addView(ui.toggleRow(tr(R.string.small_targets_at_exact_size),
+                    tr(R.string.creates_the_small_render_targets_reflect),
+                    GameOptions.flag(this, GameOptions.EXACT_TARGETS),
+                    v -> GameOptions.flag(this, GameOptions.EXACT_TARGETS, v)));
+            body.addView(ui.toggleRow(tr(R.string.reflection_mips_in_one_pass),
+                    tr(R.string.draws_the_reflection_mips_level_by_level),
+                    GameOptions.flag(this, GameOptions.REFLECTION_MIPS),
+                    v -> GameOptions.flag(this, GameOptions.REFLECTION_MIPS, v)));
+            body.addView(ui.toggleRow(tr(R.string.reflection_stagger),
+                    tr(R.string.reflection_stagger_description),
+                    GameOptions.flag(this, GameOptions.REFLECTION_STAGGER),
+                    v -> GameOptions.flag(this, GameOptions.REFLECTION_STAGGER, v)));
+            body.addView(ui.toggleRow(tr(R.string.tight_pass_area),
+                    tr(R.string.tight_pass_area_description),
+                    GameOptions.flag(this, GameOptions.TIGHT_AREA),
+                    v -> GameOptions.flag(this, GameOptions.TIGHT_AREA, v)));
+        }
+
+        LinearLayout group = ui.group();
+        LinearLayout[] toggleHolder = new LinearLayout[1];
+        toggleHolder[0] = ui.actionRow(
+                tr(advancedExpanded ? R.string.advanced_hide : R.string.advanced_show),
+                tr(R.string.advanced_desc),
+                false, v -> {
+                    advancedExpanded = !advancedExpanded;
+                    body.setVisibility(advancedExpanded ? View.VISIBLE : View.GONE);
+                    Menu.titleOf(toggleHolder[0]).setText(
+                            tr(advancedExpanded ? R.string.advanced_hide : R.string.advanced_show));
+                    Menu.refreshDividers(group);
+                    if (advancedExpanded) Menu.enter(body);
+                });
+        group.addView(toggleHolder[0]);
+        group.addView(body);
+        Menu.refreshDividers(group);
+        return group;
+    }
+
     private String chosenDriver() {
         String chosen = GameOptions.get(this, GameOptions.DRIVER);
         return GpuDrivers.find(this, chosen) == null ? "" : chosen;
@@ -1459,9 +1603,8 @@ public final class MainActivity extends AppCompatActivity {
         return name.isEmpty() ? tr(R.string.system_driver) : name;
     }
 
-    // The processor rows of both renderers, then the native renderer's own only when it is the chosen one.
+    // Core processor rows (everyday levers); low-level tweaks live in advancedPerformanceGroup().
     private View[] processorRows() {
-        boolean nativeRenderer = GameOptions.nativeRenderer(this);
         List<View> rows = new ArrayList<>();
         rows.add(ui.toggleRow(tr(R.string.pin_threads_to_cores),
                 tr(R.string.keeps_the_game_on_the_processor),
@@ -1471,40 +1614,6 @@ public final class MainActivity extends AppCompatActivity {
                 tr(R.string.instead_of_the_ring_gives_the),
                 GameOptions.flag(this, GameOptions.JOGO_RAPIDO),
                 v -> GameOptions.flag(this, GameOptions.JOGO_RAPIDO, v)));
-        rows.add(ui.toggleRow(tr(R.string.present_thread),
-                tr(R.string.present_thread_desc),
-                GameOptions.flag(this, GameOptions.PRESENT_THREAD),
-                v -> GameOptions.flag(this, GameOptions.PRESENT_THREAD, v)));
-        if (nativeRenderer) {
-            rows.add(ui.toggleRow(tr(R.string.vertex_cache_across_frames),
-                    tr(R.string.reuses_the_vertices_the_game_has),
-                    GameOptions.flag(this, GameOptions.VERTEX_CACHE),
-                    v -> GameOptions.flag(this, GameOptions.VERTEX_CACHE, v)));
-            rows.add(ui.toggleRow(tr(R.string.index_cache_across_frames),
-                    tr(R.string.reuses_the_already_converted_indices_the),
-                    GameOptions.flag(this, GameOptions.INDEX_CACHE),
-                    v -> GameOptions.flag(this, GameOptions.INDEX_CACHE, v)));
-            rows.add(ui.toggleRow(tr(R.string.vertices_without_waiting_between_passes),
-                    tr(R.string.the_gpu_starts_a_pass_s),
-                    GameOptions.flag(this, GameOptions.VERTEX_NO_WAIT),
-                    v -> GameOptions.flag(this, GameOptions.VERTEX_NO_WAIT, v)));
-            rows.add(ui.toggleRow(tr(R.string.small_targets_at_exact_size),
-                    tr(R.string.creates_the_small_render_targets_reflect),
-                    GameOptions.flag(this, GameOptions.EXACT_TARGETS),
-                    v -> GameOptions.flag(this, GameOptions.EXACT_TARGETS, v)));
-            rows.add(ui.toggleRow(tr(R.string.reflection_mips_in_one_pass),
-                    tr(R.string.draws_the_reflection_mips_level_by_level),
-                    GameOptions.flag(this, GameOptions.REFLECTION_MIPS),
-                    v -> GameOptions.flag(this, GameOptions.REFLECTION_MIPS, v)));
-            rows.add(ui.toggleRow(tr(R.string.reflection_stagger),
-                    tr(R.string.reflection_stagger_description),
-                    GameOptions.flag(this, GameOptions.REFLECTION_STAGGER),
-                    v -> GameOptions.flag(this, GameOptions.REFLECTION_STAGGER, v)));
-            rows.add(ui.toggleRow(tr(R.string.tight_pass_area),
-                    tr(R.string.tight_pass_area_description),
-                    GameOptions.flag(this, GameOptions.TIGHT_AREA),
-                    v -> GameOptions.flag(this, GameOptions.TIGHT_AREA, v)));
-        }
         if (GameOptions.PERFORMANCE_HINTS_IN_MENU) {
             rows.add(ui.toggleRow(tr(R.string.performance_hints_adpf),
                     tr(R.string.tells_android_how_long_each_frame),
@@ -1788,7 +1897,7 @@ public final class MainActivity extends AppCompatActivity {
                         }),
                 lockRow);
 
-        return pageScroll(ui.pageTitle(pageName(SOUND), null),
+        return pageScroll(ui.pageTitle(pageName(CONTROLS_AUDIO), null),
                 ui.header(tr(R.string.volume)),
                 volumeBox,
                 volumeFooter,
@@ -2023,44 +2132,45 @@ public final class MainActivity extends AppCompatActivity {
         LinearLayout importSave = ui.actionRow(tr(R.string.import_a_save),
                 tr(R.string.from_an_export_or_an_automatic),
                 false, v -> withStorageAccess(this::chooseSaveToImport));
-        LinearLayout importLegacy = ui.actionRow("Import from FH2 Recompiled",
-                "Selectively import Game, Shaders, Saves, Pipeline Cache, or Logs without deleting originals.",
+        LinearLayout importLegacy = ui.actionRow(tr(R.string.import_legacy_action),
+                tr(R.string.import_legacy_desc),
                 false, v -> openLegacyImporter(null));
 
         // Shader library override
         GameFolderDiscovery.ShaderResolution shaderRes =
                 GameFolderDiscovery.resolveShaderLibrary(this, GameIso.gameDataRoot(this), gameRoot());
-        String shaderState = shaderRes.found ? (shaderRes.custom ? "Found (Custom)" : "Found (Auto)") : "Missing";
-        LinearLayout shaderStatus = ui.statusRow("Shader Library (fh2_shaders.nfsp)",
-                shaderRes.file != null ? shaderRes.file.getAbsolutePath() : "Not resolved",
+        String shaderState = shaderRes.found ? tr(shaderRes.custom ? R.string.status_custom : R.string.status_auto)
+                : tr(R.string.status_missing);
+        LinearLayout shaderStatus = ui.statusRow(tr(R.string.shader_lib_row),
+                shaderRes.file != null ? shaderRes.file.getAbsolutePath() : tr(R.string.not_resolved),
                 shaderRes.found, shaderState);
-        LinearLayout pickShader = ui.actionRow("Choose shader file/folder",
-                "Manually select fh2_shaders.nfsp (or a folder containing it).",
+        LinearLayout pickShader = ui.actionRow(tr(R.string.choose_shader_action),
+                tr(R.string.choose_shader_desc),
                 false, v -> withStorageAccess(() -> {
                     Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
                     intent.setType("*/*");
                     startActivityForResult(intent, REQUEST_SHADER_PICK);
                 }));
-        LinearLayout resetShader = ui.actionRow("Reset shader path to auto-find",
-                "Searches next to the game folder and up to 2 parent folders.",
+        LinearLayout resetShader = ui.actionRow(tr(R.string.reset_shader_action),
+                tr(R.string.reset_shader_desc),
                 true, v -> {
                     GameOptions.setCommit(this, GameOptions.SHADER_PATH, "");
                     rebuildPage(GAME);
                     rebuildPage(GRAPHICS);
-                    toast("Shader path reset to auto-find");
+                    toast(tr(R.string.shader_reset_toast));
                 });
         resetShader.setVisibility(GameOptions.get(this, GameOptions.SHADER_PATH).isEmpty() ? View.GONE : View.VISIBLE);
 
         // User-defined storage locations
-        LinearLayout pickSaves = ui.actionRow("Saves Location",
+        LinearLayout pickSaves = ui.actionRow(tr(R.string.saves_location_title),
                 AppPaths.describeUserRoot(this),
                 false, v -> withStorageAccess(() -> {
                     Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
                     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                     startActivityForResult(intent, REQUEST_SAVES_FOLDER);
                 }));
-        LinearLayout resetSaves = ui.actionRow("Reset saves to internal default",
+        LinearLayout resetSaves = ui.actionRow(tr(R.string.reset_saves_location),
                 AppPaths.defaultUserRoot(this).getAbsolutePath(),
                 true, v -> AppStorageMover.moveUserRoot(this, null, (ok, msg) -> {
                     toast(msg);
@@ -2068,15 +2178,15 @@ public final class MainActivity extends AppCompatActivity {
                 }));
         resetSaves.setVisibility(AppPaths.isCustomUserRoot(this) ? View.VISIBLE : View.GONE);
 
-        LinearLayout pickAppData = ui.actionRow("App Files (Cache & Logs) Location",
+        LinearLayout pickAppData = ui.actionRow(tr(R.string.app_files_location_title),
                 AppPaths.describeAppDataRoot(this),
                 false, v -> withStorageAccess(() -> {
                     Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
                     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                     startActivityForResult(intent, REQUEST_APPDATA_FOLDER);
                 }));
-        LinearLayout resetAppData = ui.actionRow("Reset app files to default",
-                "Internal cache + jogos/fh2-logs",
+        LinearLayout resetAppData = ui.actionRow(tr(R.string.reset_app_files_location),
+                tr(R.string.app_files_default_desc),
                 true, v -> AppStorageMover.moveAppDataRoot(this, null, (ok, msg) -> {
                     toast(msg);
                     if (ok) rebuildPage(GAME);
@@ -2088,14 +2198,14 @@ public final class MainActivity extends AppCompatActivity {
                 ui.header(tr(R.string.game_folder)),
                 ui.group(status, selectIso, selectFolder, stopIso),
                 ui.footer(tr(R.string.a_disc_image_the_xbox_360, GAME_FOLDER_NAME)),
-                ui.header("Shaders"),
+                ui.header(tr(R.string.shaders_header)),
                 ui.group(shaderStatus, pickShader, resetShader),
-                ui.header("Save & Migration"),
+                ui.header(tr(R.string.saves_migration_header)),
                 ui.group(exportSave, importSave, importLegacy),
                 ui.footer(tr(R.string.export_copies_your_progress_profile_and, GAME_FOLDER_NAME)),
-                ui.header("Storage Locations"),
+                ui.header(tr(R.string.storage_locations_header)),
                 ui.group(pickSaves, resetSaves, pickAppData, resetAppData),
-                ui.footer("Note: gpu_drivers/ and gpu_hooks/ always stay in private internal app storage because Android/libadrenotools cannot dlopen() .so drivers from external storage."));
+                ui.footer(tr(R.string.storage_drivers_footer)));
     }
 
     private ScrollView aboutPage() {
@@ -2106,14 +2216,14 @@ public final class MainActivity extends AppCompatActivity {
         hero.addView(appIcon(56), new LinearLayout.LayoutParams(dp(56), dp(56)));
         LinearLayout names = ui.column();
         names.setPadding(dp(14), 0, 0, 0);
-        names.addView(ui.text("FH2 Recompiled (Thor Edition)", 19, Menu.PRIMARY, true));
-        names.addView(ui.text("Forza Horizon 2 · Xbox 360 Recomp · GPLv3 Fork", 13, Menu.SECONDARY, false));
+        names.addView(ui.text(tr(R.string.brand_title) + " (" + tr(R.string.brand_badge) + ")", 19, Menu.PRIMARY, true));
+        names.addView(ui.text(tr(R.string.about_subtitle), 13, Menu.SECONDARY, false));
         String version = "";
         try {
             version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (PackageManager.NameNotFoundException ignored) {
         }
-        TextView versionText = ui.text(tr(R.string.version) + version + "  (upstream 0.4.5.1 · ff06249)", 12, Menu.TERTIARY, false);
+        TextView versionText = ui.text(tr(R.string.about_version_line, version), 12, Menu.TERTIARY, false);
         versionText.setPadding(0, dp(4), 0, 0);
         names.addView(versionText);
         hero.addView(names, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -2147,7 +2257,7 @@ public final class MainActivity extends AppCompatActivity {
                         Toast.makeText(this, PROJECT_URL, Toast.LENGTH_LONG).show();
                     }
                 })),
-                ui.footer("FH2 Recompiled (Thor Edition) 0.4.5.1-thor.1 — GPLv3 fork anchored to upstream 0.4.5.1 (ff06249). Fork changes: ZeroFG 1.3 MFG (2×/3×/4×), isolated :game process with Back quick menu, live frametime graph & performance overlay, AYN Thor second screen support, Adreno 7xx EDS1–3 auto-default, custom storage & shader paths, and LegacyImporter."));
+                ui.footer(tr(R.string.about_footer_summary, version)));
     }
 
     private static String reportLabel() {
@@ -2206,9 +2316,8 @@ public final class MainActivity extends AppCompatActivity {
                 homePlay.setEnabled(true);
                 if (nativeMissingShaders) {
                     new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                            .setTitle("Missing fh2_shaders.nfsp")
-                            .setMessage("The native renderer needs fh2_shaders.nfsp placed next to the game folder (or up to two parent folders above it). Without it, shaders will fail to load.\n\nExpected location:\n"
-                                    + shaderLibrary(this).getAbsolutePath())
+                            .setTitle(tr(R.string.missing_shaders_title))
+                            .setMessage(tr(R.string.missing_shaders_message, shaderLibrary(this).getAbsolutePath()))
                             .setPositiveButton(tr(R.string.back), null)
                             .setNeutralButton(tr(R.string.play_anyway),
                                     (dialog, which) -> startActivity(new Intent(this, GameActivity.class)))
@@ -2361,23 +2470,23 @@ public final class MainActivity extends AppCompatActivity {
             setImportStatus((notice == null ? "" : notice + "\n") + tr(R.string.reading_straight_from_the_iso) +
                     iso.getAbsolutePath());
             setGameReady(true);
-            Menu.titleOf(selectFolder).setText("Choose ROMs or game folder");
+            Menu.titleOf(selectFolder).setText(tr(R.string.choose_roms_or_game));
             return;
         }
         showChecks(root);
         if (isValidGameFolder(root)) {
             File lib = shaderLibrary(this);
             addCheck("fh2_shaders.nfsp", lib.isFile());
-            setImportStatus((notice == null ? "" : notice + "\n") + "Reading in place: " + root.getAbsolutePath());
+            setImportStatus((notice == null ? "" : notice + "\n") + tr(R.string.reading_in_place, root.getAbsolutePath()));
             setGameReady(true);
-            Menu.titleOf(selectFolder).setText("Change ROMs or game folder");
+            Menu.titleOf(selectFolder).setText(tr(R.string.change_roms_or_game));
         } else {
             String roms = GameOptions.get(this, GameOptions.ROMS_ROOT);
             setImportStatus(roms.isEmpty()
-                    ? "Pick your SD card ROMs folder (or the Forza Horizon 2 folder directly). Extracted folders are preferred over .iso files, and fh2_shaders.nfsp is loaded from right next to the game."
-                    : "No valid Forza Horizon 2 folder or .iso found inside: " + roms);
+                    ? tr(R.string.pick_roms_hint)
+                    : tr(R.string.no_game_found_in, roms));
             setGameReady(false);
-            Menu.titleOf(selectFolder).setText("Choose ROMs or game folder");
+            Menu.titleOf(selectFolder).setText(tr(R.string.choose_roms_or_game));
         }
     }
 
@@ -2426,7 +2535,7 @@ public final class MainActivity extends AppCompatActivity {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 File picked = GameIso.pathOf(this, data.getData());
                 if (picked == null || !picked.exists()) {
-                    toast("Could not resolve shader file path.");
+                    toast(tr(R.string.shader_resolve_error));
                     return;
                 }
                 if (picked.isFile() || picked.isDirectory()) {
@@ -2434,7 +2543,7 @@ public final class MainActivity extends AppCompatActivity {
                     showGameFolder(null);
                     rebuildPage(GAME);
                     rebuildPage(GRAPHICS);
-                    toast("Shader path set: " + picked.getName());
+                    toast(tr(R.string.shader_path_set, picked.getName()));
                 }
             }
             return;
@@ -2443,7 +2552,7 @@ public final class MainActivity extends AppCompatActivity {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 File picked = GameIso.treePathOf(data.getData());
                 if (picked == null) {
-                    toast("Could not resolve saves folder path.");
+                    toast(tr(R.string.saves_folder_error));
                     return;
                 }
                 AppStorageMover.moveUserRoot(this, picked, (ok, msg) -> {
@@ -2457,7 +2566,7 @@ public final class MainActivity extends AppCompatActivity {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 File picked = GameIso.treePathOf(data.getData());
                 if (picked == null) {
-                    toast("Could not resolve app files folder path.");
+                    toast(tr(R.string.app_files_folder_error));
                     return;
                 }
                 AppStorageMover.moveAppDataRoot(this, picked, (ok, msg) -> {
@@ -2473,7 +2582,7 @@ public final class MainActivity extends AppCompatActivity {
                 if (picked != null && picked.isDirectory()) {
                     openLegacyImporter(picked);
                 } else {
-                    toast("Could not resolve backup folder path.");
+                    toast(tr(R.string.backup_folder_error));
                 }
             }
             return;
@@ -2504,13 +2613,13 @@ public final class MainActivity extends AppCompatActivity {
     private void importGameFolder(Uri tree) {
         File picked = GameIso.treePathOf(tree);
         if (picked == null || !picked.isDirectory()) {
-            setImportStatus("Could not resolve folder path for direct access. Make sure all-files access is granted.");
+            setImportStatus(tr(R.string.folder_direct_access_error));
             return;
         }
         Menu.setRowEnabled(selectFolder, false);
         setGameReady(false);
         launchGame.setEnabled(false);
-        setImportStatus("Scanning in place: " + picked.getAbsolutePath() + "…");
+        setImportStatus(tr(R.string.scanning_in_place, picked.getAbsolutePath()));
         worker.execute(() -> {
             GameOptions.set(this, GameOptions.ROMS_ROOT, picked.getAbsolutePath());
             GameFolderDiscovery.Match match = GameFolderDiscovery.discover(this, picked);
@@ -2518,15 +2627,15 @@ public final class MainActivity extends AppCompatActivity {
                 if (match == null) {
                     GameOptions.set(this, GameOptions.GAME_FOLDER, "");
                     GameOptions.set(this, GameOptions.GAME_ISO, "");
-                    showGameFolder("No valid Forza Horizon 2 game folder or .iso found in " + picked.getAbsolutePath());
+                    showGameFolder(tr(R.string.no_game_found_in, picked.getAbsolutePath()));
                 } else if (!match.isIso) {
                     GameOptions.set(this, GameOptions.GAME_FOLDER, match.path.getAbsolutePath());
                     GameOptions.set(this, GameOptions.GAME_ISO, "");
-                    showGameFolder("Found extracted folder (preferred): " + match.path.getAbsolutePath());
+                    showGameFolder(tr(R.string.found_extracted_folder, match.path.getAbsolutePath()));
                 } else {
                     GameOptions.set(this, GameOptions.GAME_FOLDER, "");
                     GameOptions.set(this, GameOptions.GAME_ISO, match.path.getAbsolutePath());
-                    showGameFolder("Found disc image (.iso): " + match.path.getAbsolutePath());
+                    showGameFolder(tr(R.string.found_iso_file, match.path.getAbsolutePath()));
                 }
                 rebuildPage(GRAPHICS);
             });

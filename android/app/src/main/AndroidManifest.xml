@@ -38,6 +38,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Exported trampoline for home-screen pinned shortcuts and frontend launchers (Cocoon, Avalon, ES-DE). -->
+        <activity
+            android:name=".LaunchGameActivity"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.forzahorizon2.android.ACTION_LAUNCH_GAME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
         <!-- The driver test: a throwaway process, transparent (no screenOrientation: Android 8.0 refuses it on a
              translucent activity). GpuProbeActivity. -->
         <activity
@@ -49,6 +61,7 @@
         <activity
             android:name=".GameActivity"
             android:process=":game"
+            android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode|keyboard|navigation"
             android:windowSoftInputMode="stateAlwaysHidden"
             android:exported="false"

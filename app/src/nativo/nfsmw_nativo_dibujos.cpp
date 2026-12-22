@@ -7094,7 +7094,7 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     }
     ++fb_vistas_olvidadas_;
     fb_olvidados_ += fuera;
-    if (fb_vistas_olvidadas_ <= 16 || (fb_vistas_olvidadas_ & 63) == 0) {
+    if (fb_vistas_olvidadas_ <= 16 || (fb_vistas_olvidadas_ & 4095) == 0) {
       NFSMW_INFORME_ANILLO("[nativo] C6 framebuffers (build 184): vista {:016X} destruida: {} framebuffers {} con "
                            "ella; quedan {} en la cache ({} vistas y {} framebuffers desde el arranque; {} "
                            "retirados)",
@@ -7472,7 +7472,6 @@ class DibujosVulkanImpl final : public DibujosVulkan {
         return false;  // neither the thread nor the fallback (already logged): CrearTextura, with its emergency path
       }
       if (++enlaces_comprobados_ >= kEnlacesAComprobar && enlaces_fase_ == kEnlacesMirando) {
-        enlaces_fase_ = kEnlacesAplicando;
         uint64_t ns_hilo = 0;
         bool prioridad_ok = true;
         {
@@ -7480,12 +7479,20 @@ class DibujosVulkanImpl final : public DibujosVulkan {
           ns_hilo = ns_enlaces_hilo_;
           prioridad_ok = enlaces_prioridad_ok_;
         }
-        REXLOG_INFO("[nativo] C3: hilo de enlaces de texturas: {} enlaces con espera inmediata y ninguno fallido ({:.0f} "
-                    "us de media dentro de vkBindImageMemory; el anillo espero {:.0f} us de media por textura). Pasa a "
-                    "fase APLICANDO: la espera va antes de cada envio{}",
-                    enlaces_comprobados_, double(ns_hilo) / 1e3 / double(enlaces_comprobados_),
-                    double(ns_espera_enlaces_total_) / 1e3 / double(enlaces_comprobados_),
-                    prioridad_ok ? "" : " (el kernel NO acepto la prioridad del hilo)");
+        const double avg_bind_us = double(ns_hilo) / 1e3 / double(enlaces_comprobados_);
+        const double avg_wait_us = double(ns_espera_enlaces_total_) / 1e3 / double(enlaces_comprobados_);
+        if (avg_bind_us < 25.0 && avg_wait_us > avg_bind_us) {
+          ApagarEnlaces(fmt::format(
+              "no compensa en este driver ({:.1f} us de media en vkBindImageMemory vs {:.0f} us de espera)",
+              avg_bind_us, avg_wait_us));
+        } else {
+          enlaces_fase_ = kEnlacesAplicando;
+          REXLOG_INFO("[nativo] C3: hilo de enlaces de texturas: {} enlaces con espera inmediata y ninguno fallido ({:.0f} "
+                      "us de media dentro de vkBindImageMemory; el anillo espero {:.0f} us de media por textura). Pasa a "
+                      "fase APLICANDO: la espera va antes de cada envio{}",
+                      enlaces_comprobados_, avg_bind_us, avg_wait_us,
+                      prioridad_ok ? "" : " (el kernel NO acepto la prioridad del hilo)");
+        }
       }
     }
     return true;

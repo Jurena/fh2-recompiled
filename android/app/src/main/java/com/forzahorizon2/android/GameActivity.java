@@ -72,6 +72,8 @@ public final class GameActivity extends SDLActivity
     // Images presented to the screen since the start (present_frame_gen: twice the game's frames).
     private static native long nativePresentedFrames();
     private static native float nativeFrameMs();
+    private static native float nativeFrameGenHoldMs();
+    private static native float nativeFrameGenGpuMs();
     private static native void nativeSetFrameGen(boolean enabled, int multiplier);
     // Relative HDR (android_hdr.cpp): the display's current HDR/SDR ratio, for the presenter's highlights.
     private static native void nativeSetHdrHeadroom(float ratio);
@@ -89,6 +91,7 @@ public final class GameActivity extends SDLActivity
     private boolean stretchedLegacy;
     private LinearLayout hudOverlay;
     private TextView fpsLabel;
+    private TextView latencyLabel;
     private FrametimeGraphView graphView;
     private TextView usageLabel;
     private View quickMenuView;
@@ -190,8 +193,18 @@ public final class GameActivity extends SDLActivity
         hudOverlay.addView(fpsLabel, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        latencyLabel = overlayLabel("");
+        latencyLabel.setTextColor(0xFF7DD3FC);
+        latencyLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        latencyLabel.setVisibility(View.GONE);
+        LinearLayout.LayoutParams latp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        latp.topMargin = dp(2);
+        hudOverlay.addView(latencyLabel, latp);
+
         graphView = new FrametimeGraphView(this);
-        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(dp(190), dp(68));
+        graphView.setDualMode(GameOptions.isPacedTelemetry(this));
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(dp(210), dp(72));
         gp.topMargin = dp(4);
         hudOverlay.addView(graphView, gp);
 
@@ -649,11 +662,6 @@ public final class GameActivity extends SDLActivity
         }
 
         @Override
-        public boolean isRestartPending() {
-            return false;
-        }
-
-        @Override
         public void onResume() {
             closeQuickMenu();
         }
@@ -758,6 +766,10 @@ public final class GameActivity extends SDLActivity
         } else {
             hudOverlay.setVisibility(View.VISIBLE);
             fpsLabel.setVisibility(View.VISIBLE);
+            if (!pendingFrameGenEnabled && latencyLabel != null) {
+                latencyLabel.setVisibility(View.GONE);
+            }
+            graphView.setDualMode(GameOptions.isPacedTelemetry(this));
             graphView.setVisibility(showGraph ? View.VISIBLE : View.GONE);
             usageLabel.setVisibility(showPerf ? View.VISIBLE : View.GONE);
             usageLabel.setText(lastUsageText + "\n" + lastPowerText);
@@ -956,37 +968,56 @@ public final class GameActivity extends SDLActivity
                 boolean isOff = GameOptions.OVERLAY_OFF.equals(activeOverlayMode);
                 float fps;
                 float ms;
+                float holdMs;
+                float fgGpuMs;
                 try {
                     fps = nativeFps();
                     ms = nativeFrameMs();
+                    holdMs = pendingFrameGenEnabled ? nativeFrameGenHoldMs() : -1f;
+                    fgGpuMs = pendingFrameGenEnabled ? nativeFrameGenGpuMs() : -1f;
                 } catch (UnsatisfiedLinkError e) {
-                    fps = ms = -1;
+                    fps = ms = holdMs = fgGpuMs = -1f;
                 }
                 lastFps = fps;
                 lastFrameMs = ms;
+                float pacedMs = (pendingFrameGenEnabled && pendingFrameGenMultiplier > 1 && ms > 0f)
+                        ? (ms / pendingFrameGenMultiplier) : -1f;
                 boolean needGraph = GameOptions.OVERLAY_GRAPH.equals(activeOverlayMode)
                         || GameOptions.OVERLAY_PERF.equals(activeOverlayMode);
                 if (ms > 0f && needGraph) {
                     if (!isSecondScreenActive() && graphView != null) {
-                        graphView.addSample(ms);
+                        graphView.addSample(ms, pacedMs);
                     }
                 }
                 // Update text labels every ~500 ms (or immediately if second screen active for smooth graph).
                 if (++labelTick % 2 == 1) {
                     float screen = pendingFrameGenEnabled ? screenRate.sample() : -1;
                     lastScreenRate = screen;
-                    if (!isSecondScreenActive() && fpsLabel != null && !isOff) {
-                        String text = fps < 0 ? "-- fps"
-                                : screen >= 0 ? String.format(java.util.Locale.ROOT, "%.0f fps \u2192 %.0f  %.1f ms", fps, screen, ms)
-                                : String.format(java.util.Locale.ROOT, "%.0f fps  %.1f ms", fps, ms);
-                        if (!text.equals(last)) {
-                            fpsLabel.setText(text);
-                            last = text;
+                    if (!isSecondScreenActive() && !isOff) {
+                        if (fpsLabel != null) {
+                            String text = fps < 0 ? "-- fps"
+                                    : screen >= 0 ? String.format(java.util.Locale.ROOT, "%.0f fps \u2192 %.0f  %.1f ms", fps, screen, ms)
+                                    : String.format(java.util.Locale.ROOT, "%.0f fps  %.1f ms", fps, ms);
+                            if (!text.equals(last)) {
+                                fpsLabel.setText(text);
+                                last = text;
+                            }
+                        }
+                        if (latencyLabel != null) {
+                            if (pendingFrameGenEnabled && holdMs >= 0f) {
+                                String lat = fgGpuMs >= 0f
+                                        ? tr(R.string.fg_latency_hold_and_gpu, holdMs, fgGpuMs)
+                                        : tr(R.string.fg_latency_hold_only, holdMs);
+                                latencyLabel.setText(lat);
+                                latencyLabel.setVisibility(View.VISIBLE);
+                            } else {
+                                latencyLabel.setVisibility(View.GONE);
+                            }
                         }
                     }
                 }
                 if (!isOff && secondScreen != null && secondScreen.isShowing()) {
-                    secondScreen.updateFps(fps, ms, lastScreenRate);
+                    secondScreen.updateFps(fps, ms, lastScreenRate, holdMs, fgGpuMs);
                 }
                 clock.postDelayed(this, 250);
             }

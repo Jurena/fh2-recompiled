@@ -335,8 +335,11 @@ void SDLAudioDriver::Bomba() {
     auto& medida = g_medida_produccion_audio;
     medida.liberadas.fetch_add(uint32_t(hechas), std::memory_order_relaxed);
     medida.rechazadas.fetch_add(uint32_t(liberar - hechas), std::memory_order_relaxed);
-    MaximoAtomico(medida.retraso_max_ns,
-                  uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - plazo).count()));
+    const uint64_t retraso_ns =
+        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - plazo).count());
+    if (retraso_ns < 5000000000ULL) {  // Ignore suspend/resume gaps (> 5 s).
+      MaximoAtomico(medida.retraso_max_ns, retraso_ns);
+    }
     plazo += intervalo * debidas;
     if (ahora >= plazo) {
       plazo = ahora + intervalo;
@@ -366,8 +369,11 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
     auto& medida = g_medida_produccion_audio;
     medida.entregadas.fetch_add(1, std::memory_order_relaxed);
     if (anterior.time_since_epoch().count() != 0) {
-      MaximoAtomico(medida.hueco_max_ns,
-                    uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - anterior).count()));
+      const uint64_t hueco_ns =
+          uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - anterior).count());
+      if (hueco_ns < 5000000000ULL) {  // Ignore suspend/resume gaps (> 5 s).
+        MaximoAtomico(medida.hueco_max_ns, hueco_ns);
+      }
     }
     anterior = ahora;
   }
@@ -435,9 +441,11 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   {
     const auto ahora = std::chrono::steady_clock::now();
     if (llamada_sdl_anterior.time_since_epoch().count() != 0) {
-      hueco_sdl_max_ns = std::max<uint64_t>(
-          hueco_sdl_max_ns,
-          uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - llamada_sdl_anterior).count()));
+      const uint64_t hueco_ns =
+          uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ahora - llamada_sdl_anterior).count());
+      if (hueco_ns < 5000000000ULL) {  // Ignore suspend/resume gaps (> 5 s).
+        hueco_sdl_max_ns = std::max<uint64_t>(hueco_sdl_max_ns, hueco_ns);
+      }
     }
     llamada_sdl_anterior = ahora;
     ++llamadas_sdl;

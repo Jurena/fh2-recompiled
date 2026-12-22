@@ -1708,6 +1708,9 @@ std::atomic<uint64_t> g_presented_frames{0};
 std::atomic<int32_t> g_frame_gen_enabled_live{-1};
 std::atomic<int32_t> g_frame_gen_multiplier_live{0};
 std::atomic<uint32_t> g_frame_gen_generation{0};
+std::atomic<float> g_frame_gen_hold_ms{-1.0f};
+std::atomic<float> g_frame_gen_gpu_ms{-1.0f};
+std::atomic<int32_t> g_frame_gen_active_mult{1};
 
 bool IsFrameGenEnabledLive() {
   const int32_t live = g_frame_gen_enabled_live.load(std::memory_order_acquire);
@@ -1732,6 +1735,13 @@ void SetFrameGenLive(bool enabled, int32_t multiplier) {
   g_frame_gen_enabled_live.store(enabled ? 1 : 0, std::memory_order_release);
   if (enabled && !was_enabled) {
     g_frame_gen_generation.fetch_add(1, std::memory_order_acq_rel);
+  }
+  if (!enabled) {
+    g_frame_gen_hold_ms.store(-1.0f, std::memory_order_relaxed);
+    g_frame_gen_gpu_ms.store(-1.0f, std::memory_order_relaxed);
+    g_frame_gen_active_mult.store(1, std::memory_order_relaxed);
+  } else {
+    g_frame_gen_active_mult.store(clamped, std::memory_order_relaxed);
   }
   rex::cvar::SetFlagByName("present_frame_gen", enabled ? "true" : "false");
   rex::cvar::SetFlagByName("present_frame_gen_multiplier", std::to_string(clamped));
@@ -2063,15 +2073,20 @@ void Presenter::PaintFromPaintThread() {
       frame_gen_seen_generation_ = fg_gen;
       frame_gen_last_arrival_ = {};
       frame_gen_last_real_done_ = {};
+      frame_gen_last_output_done_ = {};
       frame_gen_pace_[0] = {};
       frame_gen_pace_[1] = {};
+      frame_gen_pace_[2] = {};
     }
     if (mult != frame_gen_seen_multiplier_) {
       frame_gen_seen_multiplier_ = mult;
       frame_gen_last_real_done_ = {};
+      frame_gen_last_output_done_ = {};
       frame_gen_pace_[0] = {};
       frame_gen_pace_[1] = {};
+      frame_gen_pace_[2] = {};
     }
+    g_frame_gen_active_mult.store(mult, std::memory_order_relaxed);
     const auto arrival = std::chrono::steady_clock::now();
     const double since_last_ms =
         frame_gen_last_arrival_ == std::chrono::steady_clock::time_point{}
@@ -2085,7 +2100,16 @@ void Presenter::PaintFromPaintThread() {
     const uint32_t intermediates = uint32_t(mult - 1);
     const double margin_ms = REXCVAR_GET(present_frame_gen_margen_ms);
     if (steady && paint(true, 0, intermediates)) {
-      auto last_intermediate_done = std::chrono::steady_clock::now();
+      const auto first_int_done = std::chrono::steady_clock::now();
+      if (frame_gen_last_real_done_ != std::chrono::steady_clock::time_point{}) {
+        const double real_to_first_ms =
+            std::chrono::duration<double, std::milli>(first_int_done - frame_gen_last_real_done_).count();
+        if (real_to_first_ms >= 0.0 && real_to_first_ms < 200.0) {
+          frame_gen_pace_[1].Add(real_to_first_ms);
+          frame_gen_pace_[0].Add(real_to_first_ms);
+        }
+      }
+      frame_gen_last_output_done_ = first_int_done;
       for (uint32_t k = 1; k < intermediates; ++k) {
         const double wait_ms =
             frame_gen_interval_ms_ * (double(k) / double(mult)) - margin_ms;
@@ -2094,7 +2118,13 @@ void Presenter::PaintFromPaintThread() {
               arrival + std::chrono::microseconds(int64_t(wait_ms * 1000.0)));
         }
         if (paint(true, k, intermediates)) {
-          last_intermediate_done = std::chrono::steady_clock::now();
+          const auto out_done = std::chrono::steady_clock::now();
+          const double step_ms =
+              std::chrono::duration<double, std::milli>(out_done - frame_gen_last_output_done_).count();
+          if (step_ms >= 0.0 && step_ms < 200.0) {
+            frame_gen_pace_[0].Add(step_ms);
+          }
+          frame_gen_last_output_done_ = out_done;
         }
       }
       const double real_wait_ms =
@@ -2105,27 +2135,44 @@ void Presenter::PaintFromPaintThread() {
       }
       paint(false, 0, intermediates);
       const auto real_done = std::chrono::steady_clock::now();
-      frame_gen_pace_[0].Add(
-          std::chrono::duration<double, std::milli>(real_done - last_intermediate_done).count());
-      if (frame_gen_last_real_done_ != std::chrono::steady_clock::time_point{}) {
-        frame_gen_pace_[1].Add(
-            std::chrono::duration<double, std::milli>(last_intermediate_done - frame_gen_last_real_done_).count());
+      const double last_step_ms =
+          std::chrono::duration<double, std::milli>(real_done - frame_gen_last_output_done_).count();
+      if (last_step_ms >= 0.0 && last_step_ms < 200.0) {
+        frame_gen_pace_[0].Add(last_step_ms);
       }
+      const double hold_ms = std::chrono::duration<double, std::milli>(real_done - arrival).count();
+      if (hold_ms >= 0.0 && hold_ms < 500.0) {
+        frame_gen_pace_[2].Add(hold_ms);
+        const float prev_hold = g_frame_gen_hold_ms.load(std::memory_order_relaxed);
+        const float smoothed_hold = prev_hold < 0.0f
+                                        ? float(hold_ms)
+                                        : prev_hold + (float(hold_ms) - prev_hold) * 0.2f;
+        g_frame_gen_hold_ms.store(smoothed_hold, std::memory_order_relaxed);
+      }
+      frame_gen_last_output_done_ = real_done;
       frame_gen_last_real_done_ = real_done;
     } else if (!steady) {
+      g_frame_gen_hold_ms.store(0.0f, std::memory_order_relaxed);
+      frame_gen_last_real_done_ = {};
+      frame_gen_last_output_done_ = {};
       paint(false, 0, intermediates);
     }
     if (++frame_gen_log_counter_ % 600 == 0) {
       REXLOG_INFO(
-          "[presentador] frame gen ({}x): intervalo medio entre fotogramas del juego {:.2f} ms; intermedio -> real "
-          "{:.1f} ms ({:.1f}-{:.1f}), real -> intermedio {:.1f} ms ({:.1f}-{:.1f}), {} pares",
-          mult, frame_gen_interval_ms_, frame_gen_pace_[0].Mean(), frame_gen_pace_[0].min, frame_gen_pace_[0].max,
-          frame_gen_pace_[1].Mean(), frame_gen_pace_[1].min, frame_gen_pace_[1].max, frame_gen_pace_[0].count);
+          "[presentador] frame gen ({}x): juego {:.2f} ms; paso {:.1f} ms ({:.1f}-{:.1f}, {} salidas), "
+          "real -> intermedio 1 {:.1f} ms ({:.1f}-{:.1f}), retencion {:.1f} ms ({:.1f}-{:.1f}), {} fotogramas",
+          mult, frame_gen_interval_ms_,
+          frame_gen_pace_[0].Mean(), frame_gen_pace_[0].min, frame_gen_pace_[0].max, frame_gen_pace_[0].count,
+          frame_gen_pace_[1].Mean(), frame_gen_pace_[1].min, frame_gen_pace_[1].max,
+          frame_gen_pace_[2].Mean(), frame_gen_pace_[2].min, frame_gen_pace_[2].max, frame_gen_pace_[2].count);
       frame_gen_pace_[0] = {};
       frame_gen_pace_[1] = {};
+      frame_gen_pace_[2] = {};
     }
     return;
   }
+  g_frame_gen_hold_ms.store(-1.0f, std::memory_order_relaxed);
+  g_frame_gen_active_mult.store(1, std::memory_order_relaxed);
   paint(false);
 }
 

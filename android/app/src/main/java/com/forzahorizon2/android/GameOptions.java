@@ -31,7 +31,11 @@ final class GameOptions {
     static final String OVERLAY_FPS = "fps";
     static final String OVERLAY_GRAPH = "graph";
     static final String OVERLAY_PERF = "perf";
-    static final String USE_SECOND_SCREEN = "use_second_screen";  // AYN Thor presentation display, default ON if available
+    static final String TELEMETRY_STYLE = "telemetry_style";  // "guest" or "paced"
+    static final String TELEMETRY_GUEST = "guest";
+    static final String TELEMETRY_PACED = "paced";
+    static final String USE_SECOND_SCREEN = "use_second_screen";  // companion presentation display, default ON if available
+    static final String SWAP_SCREENS = "swap_screens";  // prep for external/clip-on dual screens
     static final String PRESENT_MODE = "present_mode";        // "fifo" (vsync) or "mailbox"
     static final String PRESENT_THREAD = "present_thread";    // present_hilo_propio, off by default (unstable)
     static final String FRAME_GEN = "frame_gen";              // present_frame_gen: a frame between every two, off
@@ -159,6 +163,7 @@ final class GameOptions {
         switch (key) {
             case RESOLUTION: return RES_NATIVE;
             case OVERLAY_MODE: return OVERLAY_OFF;
+            case TELEMETRY_STYLE: return TELEMETRY_PACED;
             case FRAME_GEN_MULTIPLIER: return "2";
             case RENDERER: return "native";
             case PRESENT_MODE: return "fifo";
@@ -257,6 +262,15 @@ final class GameOptions {
                 .putBoolean(SHOW_USAGE, OVERLAY_PERF.equals(valid));
         if (commit) ed.commit();
         else ed.apply();
+    }
+
+    static String telemetryStyle(Context context) {
+        String style = get(context, TELEMETRY_STYLE);
+        return TELEMETRY_GUEST.equals(style) ? TELEMETRY_GUEST : TELEMETRY_PACED;
+    }
+
+    static boolean isPacedTelemetry(Context context) {
+        return TELEMETRY_PACED.equals(telemetryStyle(context));
     }
 
     static int frameGenMultiplier(Context context) {

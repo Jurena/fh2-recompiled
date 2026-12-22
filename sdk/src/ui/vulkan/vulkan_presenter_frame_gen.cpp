@@ -672,6 +672,7 @@ void VulkanPresenter::FrameGenShutdown() {
   fg.zerofg_generation = 0;
   fg.multiplier = 2;
 #endif
+  rex::ui::g_frame_gen_gpu_ms.store(-1.0f, std::memory_order_relaxed);
   util::DestroyAndNullHandle(dfn.vkDestroyQueryPool, device, fg.timestamps);
   for (bool& written : fg.timestamp_written) {
     written = false;
@@ -1049,8 +1050,16 @@ bool VulkanPresenter::FrameGenRecordIntermediate(VkCommandBuffer command_buffer,
                                         sizeof(ticks), ticks, sizeof(uint64_t),
                                         VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
               ticks[1] >= ticks[0]) {
-            fg.gpu_ms_sum += double(ticks[1] - ticks[0]) * fg.timestamp_period_ns / 1e6;
+            const double sample_ms = double(ticks[1] - ticks[0]) * fg.timestamp_period_ns / 1e6;
+            fg.gpu_ms_sum += sample_ms;
             ++fg.gpu_ms_count;
+            if (sample_ms >= 0.0 && sample_ms < 50.0) {
+              const float prev_gpu = rex::ui::g_frame_gen_gpu_ms.load(std::memory_order_relaxed);
+              const float smoothed = prev_gpu < 0.0f
+                                         ? float(sample_ms)
+                                         : prev_gpu + (float(sample_ms) - prev_gpu) * 0.2f;
+              rex::ui::g_frame_gen_gpu_ms.store(smoothed, std::memory_order_relaxed);
+            }
           }
         }
         dfn.vkCmdResetQueryPool(command_buffer, fg.timestamps, slot * 2, 2);
@@ -1147,8 +1156,16 @@ bool VulkanPresenter::FrameGenRecordIntermediate(VkCommandBuffer command_buffer,
       if (dfn.vkGetQueryPoolResults(vulkan_device_->device(), fg.timestamps, slot * 2, 2, sizeof(ticks),
                                     ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
           ticks[1] >= ticks[0]) {
-        fg.gpu_ms_sum += double(ticks[1] - ticks[0]) * fg.timestamp_period_ns / 1e6;
+        const double sample_ms = double(ticks[1] - ticks[0]) * fg.timestamp_period_ns / 1e6;
+        fg.gpu_ms_sum += sample_ms;
         ++fg.gpu_ms_count;
+        if (sample_ms >= 0.0 && sample_ms < 50.0) {
+          const float prev_gpu = rex::ui::g_frame_gen_gpu_ms.load(std::memory_order_relaxed);
+          const float smoothed = prev_gpu < 0.0f
+                                     ? float(sample_ms)
+                                     : prev_gpu + (float(sample_ms) - prev_gpu) * 0.2f;
+          rex::ui::g_frame_gen_gpu_ms.store(smoothed, std::memory_order_relaxed);
+        }
       }
     }
     dfn.vkCmdResetQueryPool(command_buffer, fg.timestamps, slot * 2, 2);
