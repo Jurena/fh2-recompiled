@@ -39,8 +39,8 @@ android {
         applicationId 'com.forzahorizon2.android.thor'
         minSdk 26
         targetSdk 35
-        versionCode 15
-        versionName '0.4.5.1-thor.5'
+        versionCode 16
+        versionName '0.4.5.1-thor.6'
         buildConfigField 'String', 'GIT_COMMIT', "\"${gitCommit}${gitDirty}\""
         buildConfigField 'String', 'GIT_DATE', "\"${gitDate}\""
         ndk {

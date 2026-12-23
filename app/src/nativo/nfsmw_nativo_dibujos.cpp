@@ -300,6 +300,10 @@ REXCVAR_DEFINE_BOOL(fh2_nativo_cache_buscas_comprobar, false, "FH2",
                     "Native renderer (measurement): fingerprint each fetch cache hit against the guest data and count "
                     "the mismatches (they miss and copy as usual)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(fh2_nativo_cache_buscas_mb, 0, "FH2",
+                     "Native renderer: FH2 fetch cache size in MB (0 = auto from maxStorageBufferRange)")
+    .range(0, 192)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_DOUBLE(fh2_nativo_a2c_umbral, 0.5, "FH2",
                       "Native renderer (test): alpha threshold that stands in for alpha to coverage, with "
                       "fh2_nativo_a2c_pontilhado off");
@@ -15676,19 +15680,39 @@ class DibujosVulkanImpl final : public DibujosVulkan {
   }
 
   // fh2_nativo_cache_buscas: its persistent buffer, storage usage (binding 3), of the upload buffer's memory type and
-  // mapped for good, and its write watch. 58 MB on every phone, under the 64 MB the upload buffer already binds whole
-  // there (so it fits maxStorageBufferRange): 40 MB of cache segments and a 6 MB transient area per work slot. The
-  // transient areas take what is not cached, so a submission is only forced when one fills, like the upload buffer.
-  // Before them, hits kept every segment busy and the S23 Ultra forced ~110 submissions a second. If anything fails,
-  // the fetches stay in the upload buffer.
+  // mapped for good, and its write watch. Base is 10 x 4 MB segments (40 MB) + 3 x 6 MB transient (58 MB total) when
+  // maxStorageBufferRange < 128 MB. On drivers with >= 128 MB (typical Adreno 740 / Turnip), scales to 20 segments
+  // (80 MB + 18 MB transient = 98 MB) unless overridden by fh2_nativo_cache_buscas_mb. Always clamped to
+  // maxStorageBufferRange and CacheVerticesEntreFotogramas::kMaxSegmentos. If anything fails, fetches stay in the
+  // upload buffer.
   void CrearCacheBuscas() {
     if (!REXCVAR_GET(fh2_nativo_cache_buscas) || memoria_ == nullptr) {
       return;
     }
-    cache_buscas_.Configurar(kSegmentosCacheBuscas);
+    const uint64_t max_rango = dispositivo_->properties().maxStorageBufferRange;
+    const uint64_t transitorio_total = uint64_t(kRanurasDeTrabajo) * kBuscasTransitoria;
+    const uint64_t max_seg_rango =
+        max_rango > transitorio_total
+            ? (max_rango - transitorio_total) / CacheVerticesEntreFotogramas::kTamanoSegmento
+            : 0;
+    const uint32_t max_seg = uint32_t(std::min<uint64_t>(max_seg_rango, CacheVerticesEntreFotogramas::kMaxSegmentos));
+    if (max_seg < 2) {
+      REXLOG_ERROR("[fh2 nativo] cache de buscas: maxStorageBufferRange ({} MB) insuficiente; quedan en el de subida",
+                   max_rango >> 20);
+      return;
+    }
+    const int32_t pedido_mb = REXCVAR_GET(fh2_nativo_cache_buscas_mb);
+    uint32_t segmentos = kSegmentosCacheBuscas;
+    if (pedido_mb > 0) {
+      segmentos = std::max<uint32_t>(2, uint32_t(pedido_mb) / uint32_t(CacheVerticesEntreFotogramas::kTamanoSegmento >> 20));
+    } else if (max_rango >= (uint64_t(128) << 20)) {
+      segmentos = 20;  // 80 MB cache + 18 MB transient = 98 MB (<= 128 MB)
+    }
+    segmentos = std::clamp<uint32_t>(segmentos, 2, max_seg);
+    cache_buscas_.Configurar(segmentos);
     VkBufferCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    info.size = cache_buscas_.Tamano() + kRanurasDeTrabajo * kBuscasTransitoria;
+    info.size = cache_buscas_.Tamano() + transitorio_total;
     info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     bool bien = dfn_.vkCreateBuffer(device_, &info, nullptr, &cache_buscas_bufer_) == VK_SUCCESS;
@@ -15719,10 +15743,12 @@ class DibujosVulkanImpl final : public DibujosVulkan {
     }
     cache_buscas_activo_ = true;
     cache_buscas_comprobar_ = REXCVAR_GET(fh2_nativo_cache_buscas_comprobar);
-    REXLOG_INFO("[fh2 nativo] cache de buscas: ENCENDIDA, {} MB en el tipo de memoria {} ({}){}",
-                cache_buscas_.Tamano() >> 20, subida_tipo_,
-                subida_coherente_ ? "coherente" : "se publica antes de enviar",
-                cache_buscas_comprobar_ ? "; comprobando cada acierto con XXH3" : "");
+    REXLOG_INFO(
+        "[fh2 nativo] cache de buscas: ENCENDIDA, {} MB ({} seg x 4 MB + {} MB transitoria, maxStorageBufferRange {} "
+        "MB) en el tipo de memoria {} ({}){}",
+        cache_buscas_.Tamano() >> 20, segmentos, transitorio_total >> 20, max_rango >> 20, subida_tipo_,
+        subida_coherente_ ? "coherente" : "se publica antes de enviar",
+        cache_buscas_comprobar_ ? "; comprobando cada acierto con XXH3" : "");
   }
 
   void DestruirCacheBuscas() {

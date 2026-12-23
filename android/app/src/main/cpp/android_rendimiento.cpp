@@ -473,6 +473,12 @@ namespace {
 struct AdpfThread {
   pid_t tid = 0;
   int64_t prev_ns = -1;
+  bool dead = false;
+};
+
+struct AdpfSelectionState {
+  pid_t pending_challenger = -1;
+  int pending_streak = 0;
 };
 
 struct Adpf {
@@ -495,6 +501,8 @@ struct Adpf {
   // Periodic telemetry (zero allocations on Swap hot path).
   uint32_t reports = 0;
   uint32_t slip_boosts = 0;
+  uint32_t slip_5_20 = 0;
+  uint32_t slip_gt_20 = 0;
   uint32_t cpu_failures = 0;
   int64_t sum_reported_ns = 0;
   int64_t max_reported_ns = 0;
@@ -529,8 +537,21 @@ std::string FormatTidList(const std::vector<pid_t>& tids) {
   return out;
 }
 
+std::string FormatCpuMask(const cpu_set_t& mask) {
+  std::string out;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (!CPU_ISSET(cpu, &mask)) continue;
+    if (!out.empty()) out += ',';
+    out += std::to_string(cpu);
+  }
+  return out.empty() ? "none" : out;
+}
+
 void UpdateAdpfFromSnapshot(const std::vector<ThreadSnapshot>& prev,
-                            const std::vector<ThreadSnapshot>& now) {
+                            const std::vector<ThreadSnapshot>& now,
+                            AdpfSelectionState& sel,
+                            int64_t& ipc_us_out) {
+  ipc_us_out = 0;
   Adpf& a = AdpfState();
   {
     std::lock_guard<std::mutex> lock(a.mutex);
@@ -538,69 +559,177 @@ void UpdateAdpfFromSnapshot(const std::vector<ThreadSnapshot>& prev,
   }
 
   std::vector<std::pair<unsigned long long, pid_t>> game;
-  std::vector<pid_t> chosen;
-  pid_t ring_tid = -1;
+  std::vector<pid_t> ring_tids;
+  std::map<pid_t, unsigned long long> alive_xthreads;
   for (const auto& info : now) {
     const unsigned long long used =
         HasPrevTid(prev, info.tid) ? (info.ticks - FindPrevTicks(prev, info.tid)) : 0;
     if ((NamedLikeNativeRing(info.comm) && IsNativeRingTid(info.tid)) ||
         info.comm.rfind("GPU Commands", 0) == 0) {
-      chosen.push_back(info.tid);
-      ring_tid = info.tid;
-    } else if (info.comm.rfind("XThread", 0) == 0 && used > 0) {
-      game.emplace_back(used, info.tid);
+      ring_tids.push_back(info.tid);
+    } else if (info.comm.rfind("XThread", 0) == 0) {
+      alive_xthreads[info.tid] = used;
+      if (used > 0) game.emplace_back(used, info.tid);
     }
   }
+  std::sort(ring_tids.begin(), ring_tids.end());
+  ring_tids.erase(std::unique(ring_tids.begin(), ring_tids.end()), ring_tids.end());
   std::sort(game.rbegin(), game.rend());
-  for (size_t i = 0; i < game.size() && i < 3; ++i) chosen.push_back(game[i].second);
+
+  std::lock_guard<std::mutex> lock(a.mutex);
+  const bool is_initial = (a.session == nullptr);
+  const char* reason = "lista alterada";
+  std::vector<pid_t> chosen = ring_tids;
+  bool ring_changed = false;
+  bool game_dropped = false;
+  bool game_filled = false;
+  bool game_swapped_clear = false;
+  bool game_swapped_streak = false;
+
+  if (is_initial) {
+    for (size_t i = 0; i < game.size() && i < 3; ++i) chosen.push_back(game[i].second);
+    sel.pending_challenger = -1;
+    sel.pending_streak = 0;
+    reason = "inicial";
+  } else {
+    // Check if ring threads changed relative to the previous set.
+    for (pid_t rt : ring_tids) {
+      const bool had = std::find_if(a.threads.begin(), a.threads.end(),
+                                    [rt](const AdpfThread& t) { return t.tid == rt; }) != a.threads.end();
+      if (!had) ring_changed = true;
+    }
+
+    // Keep surviving live, non-dead XThread slots.
+    constexpr size_t kMaxGameSlots = 3;
+    std::vector<std::pair<unsigned long long, pid_t>> kept;
+    kept.reserve(kMaxGameSlots);
+    for (const AdpfThread& t : a.threads) {
+      if (std::binary_search(ring_tids.begin(), ring_tids.end(), t.tid)) continue;
+      auto it = alive_xthreads.find(t.tid);
+      if (t.dead || it == alive_xthreads.end()) {
+        game_dropped = true;
+        continue;
+      }
+      if (kept.size() < kMaxGameSlots) {
+        kept.emplace_back(it->second, t.tid);
+      }
+    }
+
+    // Gather challengers not already in kept.
+    std::vector<std::pair<unsigned long long, pid_t>> challengers;
+    challengers.reserve(game.size());
+    for (const auto& g : game) {
+      const bool already_kept = std::find_if(kept.begin(), kept.end(),
+                                             [&g](const auto& k) { return k.second == g.second; }) != kept.end();
+      if (!already_kept) challengers.push_back(g);
+    }
+
+    // Fill any empty slots immediately.
+    size_t ch_idx = 0;
+    while (kept.size() < kMaxGameSlots && ch_idx < challengers.size()) {
+      kept.push_back(challengers[ch_idx++]);
+      game_filled = true;
+    }
+
+    // Hysteresis for replacing the weakest kept XThread:
+    // swap immediately on >20% win (or replacing an idle 0-tick thread),
+    // otherwise require leading for 2 consecutive monitor cycles.
+    bool saw_close_lead = false;
+    while (kept.size() == kMaxGameSlots && ch_idx < challengers.size()) {
+      auto weakest_it = std::min_element(kept.begin(), kept.end(),
+                                         [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+      const auto& challenger = challengers[ch_idx];
+      if (challenger.first <= weakest_it->first) break;
+      const bool clear_win = (weakest_it->first == 0) ||
+                             ((challenger.first - weakest_it->first) * 5 > weakest_it->first);
+      if (clear_win) {
+        *weakest_it = challenger;
+        game_swapped_clear = true;
+        ++ch_idx;
+        sel.pending_challenger = -1;
+        sel.pending_streak = 0;
+      } else {
+        saw_close_lead = true;
+        if (sel.pending_challenger == challenger.second) {
+          if (++sel.pending_streak >= 2) {
+            *weakest_it = challenger;
+            game_swapped_streak = true;
+            sel.pending_challenger = -1;
+            sel.pending_streak = 0;
+          }
+        } else {
+          sel.pending_challenger = challenger.second;
+          sel.pending_streak = 1;
+        }
+        break;
+      }
+    }
+    if (!saw_close_lead && !game_swapped_streak) {
+      sel.pending_challenger = -1;
+      sel.pending_streak = 0;
+    }
+
+    for (const auto& k : kept) chosen.push_back(k.second);
+    if (ring_changed) {
+      reason = "anel/ring";
+    } else if (game_swapped_clear) {
+      reason = "XThread +20%";
+    } else if (game_swapped_streak) {
+      reason = "XThread 2 ciclos";
+    } else if (game_filled) {
+      reason = "XThread vaga";
+    } else if (game_dropped) {
+      reason = "XThread encerrado";
+    }
+  }
+
   std::sort(chosen.begin(), chosen.end());
   if (chosen.empty()) return;
 
-  std::lock_guard<std::mutex> lock(a.mutex);
   bool same = (chosen.size() == a.threads.size());
   for (size_t i = 0; same && i < chosen.size(); ++i) {
     if (chosen[i] != a.threads[i].tid) same = false;
   }
   if (same) return;
 
-  const bool is_initial = (a.session == nullptr);
-  const pid_t prev_busiest = game.empty() ? -1 : game[0].second;
-  const char* reason = is_initial ? "inicial"
-                       : (ring_tid > 0 && std::find_if(a.threads.begin(), a.threads.end(),
-                                                       [ring_tid](const AdpfThread& t) {
-                                                         return t.tid == ring_tid;
-                                                       }) == a.threads.end())
-                           ? "anel/ring"
-                       : (prev_busiest > 0) ? "XThread mais ocupado"
-                                            : "lista alterada";
-
   if (!a.session) {
     a.target_ns = AdpfTargetNs();
     a.budget_ns = int64_t(double(a.target_ns) / 0.85);
+    const auto ipc_t0 = std::chrono::steady_clock::now();
     a.session = a.create_session(a.get_manager(), chosen.data(), chosen.size(), a.target_ns);
     if (a.session && a.prefer_efficiency) a.prefer_efficiency(a.session, false);
+    ipc_us_out = std::chrono::duration_cast<std::chrono::microseconds>(
+                     std::chrono::steady_clock::now() - ipc_t0).count();
     REXLOG_INFO(
-        "[adpf] sessao {} com {} threads [{}] (alvo {:.1f} ms, orcamento {:.1f} ms; trabalho = CPU da thread mais "
-        "ocupada)",
+        "[adpf] sessao {} com {} threads [{}] (alvo {:.1f} ms, orcamento {:.1f} ms, ipc {} us; trabalho = CPU da "
+        "thread mais ocupada)",
         a.session ? "criada" : "NAO criada", chosen.size(), FormatTidList(chosen), double(a.target_ns) / 1e6,
-        double(a.budget_ns) / 1e6);
+        double(a.budget_ns) / 1e6, ipc_us_out);
   } else {
-    if (a.set_threads) a.set_threads(a.session, chosen.data(), chosen.size());
-    REXLOG_INFO("[adpf] threads atualizadas ({}): {} [{}]", reason, chosen.size(), FormatTidList(chosen));
+    if (a.set_threads) {
+      const auto ipc_t0 = std::chrono::steady_clock::now();
+      a.set_threads(a.session, chosen.data(), chosen.size());
+      ipc_us_out = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - ipc_t0).count();
+    }
+    REXLOG_INFO("[adpf] threads atualizadas ({}): {} [{}] (ipc {} us)",
+                reason, chosen.size(), FormatTidList(chosen), ipc_us_out);
   }
 
-  // Build new flat vector preserving prev_ns for surviving TIDs.
+  // Build new flat vector preserving prev_ns and dead for surviving TIDs.
   std::vector<AdpfThread> next;
   next.reserve(chosen.size());
   for (pid_t tid : chosen) {
     int64_t prev_ns = -1;
+    bool dead = false;
     for (const auto& old : a.threads) {
       if (old.tid == tid) {
         prev_ns = old.prev_ns;
+        dead = old.dead;
         break;
       }
     }
-    next.push_back(AdpfThread{tid, prev_ns});
+    next.push_back(AdpfThread{tid, prev_ns, dead});
   }
   a.threads.swap(next);
 }
@@ -665,6 +794,13 @@ void ConsolidatedMonitorLoop() {
   // State for rules mode
   std::map<int, std::string> applied;  // tid -> rule prefix last applied
   std::map<int, uint32_t> resets;      // tid -> count of OS resets since last log
+  std::map<int, uint32_t> star_resets_by_tid;
+  uint32_t star_resets = 0;
+  std::string star_last_from;
+  std::string star_last_to;
+
+  // State for ADPF hysteresis
+  AdpfSelectionState adpf_sel;
 
   // State for jogo-rapido mode
   std::map<pid_t, std::string> audio_avisados;
@@ -679,6 +815,7 @@ void ConsolidatedMonitorLoop() {
   uint32_t perf_cycles = 0;
   int64_t perf_sum_us = 0;
   int64_t perf_max_us = 0;
+  int64_t ipc_max_us = 0;
 
   while (true) {
     std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -721,8 +858,9 @@ void ConsolidatedMonitorLoop() {
       }
     }
 
+    int64_t adpf_ipc_us = 0;
     if (adpf_enabled) {
-      UpdateAdpfFromSnapshot(before, now);
+      UpdateAdpfFromSnapshot(before, now, adpf_sel, adpf_ipc_us);
     }
 
     if (mode == AffinityMode::kRules) {
@@ -740,13 +878,32 @@ void ConsolidatedMonitorLoop() {
               }
               applied[s.tid] = rule.prefix;
               resets[s.tid] = 0;
-            } else if (!rule.prefix.empty() && (++resets[s.tid] % 30u) == 0u) {
-              REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}' (reaplicada {} veces tras cambio del SO)",
-                          s.comm, s.tid, rule.prefix, resets[s.tid]);
+            } else if (!rule.prefix.empty()) {
+              const uint32_t count = ++resets[s.tid];
+              if (count == 1u) {
+                REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}' (1a reaplicacao: SO mudou mascara [{}] -> [{}])",
+                            s.comm, s.tid, rule.prefix, FormatCpuMask(current), FormatCpuMask(rule.cores));
+              } else if ((count % 30u) == 0u) {
+                REXLOG_INFO("[afinidade] '{}' (tid {}) -> regra '{}' (reaplicada {} veces tras cambio del SO)",
+                            s.comm, s.tid, rule.prefix, count);
+              }
+            } else {
+              ++star_resets;
+              ++star_resets_by_tid[s.tid];
+              star_last_from = FormatCpuMask(current);
+              star_last_to = FormatCpuMask(rule.cores);
             }
           }
           break;
         }
+      }
+      if ((cycles % 30u) == 0u && star_resets > 0) {
+        REXLOG_INFO("[afinidade] regra '*': {} reaplicacoes em {} threads nos ultimos 60 s (ultima mascara SO: [{}] -> [{}])",
+                    star_resets, star_resets_by_tid.size(), star_last_from, star_last_to);
+        star_resets = 0;
+        star_resets_by_tid.clear();
+        star_last_from.clear();
+        star_last_to.clear();
       }
     } else if (mode == AffinityMode::kJogoRapido) {
       pid_t ocupado = -1;
@@ -815,17 +972,25 @@ void ConsolidatedMonitorLoop() {
 
     const int64_t elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-    perf_sum_us += elapsed_us;
-    if (elapsed_us > perf_max_us) perf_max_us = elapsed_us;
+    const int64_t local_us = std::max<int64_t>(0, elapsed_us - adpf_ipc_us);
+    perf_sum_us += local_us;
+    if (local_us > perf_max_us) perf_max_us = local_us;
+    if (adpf_ipc_us > ipc_max_us) ipc_max_us = adpf_ipc_us;
     ++perf_cycles;
-    if (elapsed_us > 5000) {
-      REXLOG_WARN("[monitor] ciclo lento: {} us ({} threads)", elapsed_us, before.size());
+    if (local_us > 5000) {
+      REXLOG_WARN("[monitor] ciclo lento: {} us ({} threads, adpf ipc {} us)", local_us, before.size(), adpf_ipc_us);
     } else if (perf_cycles >= 30) {
-      REXLOG_INFO("[monitor] 30 ciclos: avg {} us, max {} us ({} threads)", perf_sum_us / perf_cycles, perf_max_us,
-                  before.size());
+      if (ipc_max_us > 0) {
+        REXLOG_INFO("[monitor] 30 ciclos: avg {} us, max {} us, ipc max {} us ({} threads)",
+                    perf_sum_us / perf_cycles, perf_max_us, ipc_max_us, before.size());
+      } else {
+        REXLOG_INFO("[monitor] 30 ciclos: avg {} us, max {} us ({} threads)", perf_sum_us / perf_cycles, perf_max_us,
+                    before.size());
+      }
       perf_cycles = 0;
       perf_sum_us = 0;
       perf_max_us = 0;
+      ipc_max_us = 0;
     }
   }
 }
@@ -948,8 +1113,10 @@ extern "C" void fh2_android_fotograma(int64_t periodo_ns) {
   if (!a.session) return;
   int64_t trabalho = 0;
   for (AdpfThread& t : a.threads) {
+    if (t.dead) continue;
     const int64_t agora = ThreadCpuNs(t.tid);
     if (agora < 0) {
+      t.dead = true;
       ++a.cpu_failures;
       continue;
     }
@@ -969,6 +1136,11 @@ extern "C" void fh2_android_fotograma(int64_t periodo_ns) {
     if (boosted > trabalho) {
       reported_ns = boosted;
       ++a.slip_boosts;
+      if (periodo_ns <= budget_ns + budget_ns / 5) {
+        ++a.slip_5_20;
+      } else {
+        ++a.slip_gt_20;
+      }
     }
   }
   reported_ns = std::min(reported_ns, budget_ns * 2);
@@ -980,19 +1152,21 @@ extern "C" void fh2_android_fotograma(int64_t periodo_ns) {
     const double max_ms = double(a.max_reported_ns) / 1e6;
     if (a.cpu_failures > 0) {
       REXLOG_WARN(
-          "[adpf] 300 quadros: avg {:.1f} ms, max {:.1f} ms, slip_boost={}, cpu_falhas={} (ultimo: cpu {:.1f} ms / "
-          "periodo {:.1f} ms, alvo {:.1f} ms)",
-          avg_ms, max_ms, a.slip_boosts, a.cpu_failures, double(trabalho) / 1e6, double(periodo_ns) / 1e6,
-          double(a.target_ns) / 1e6);
+          "[adpf] 300 quadros: avg {:.1f} ms, max {:.1f} ms, slip_boost={} (5-20%={}, >20%={}), cpu_falhas={} (ultimo: "
+          "cpu {:.1f} ms / periodo {:.1f} ms, alvo {:.1f} ms)",
+          avg_ms, max_ms, a.slip_boosts, a.slip_5_20, a.slip_gt_20, a.cpu_failures, double(trabalho) / 1e6,
+          double(periodo_ns) / 1e6, double(a.target_ns) / 1e6);
     } else {
       REXLOG_INFO(
-          "[adpf] 300 quadros: avg {:.1f} ms, max {:.1f} ms, slip_boost={} (ultimo: cpu {:.1f} ms / periodo {:.1f} ms, "
-          "alvo {:.1f} ms)",
-          avg_ms, max_ms, a.slip_boosts, double(trabalho) / 1e6, double(periodo_ns) / 1e6,
+          "[adpf] 300 quadros: avg {:.1f} ms, max {:.1f} ms, slip_boost={} (5-20%={}, >20%={}) (ultimo: cpu {:.1f} ms / "
+          "periodo {:.1f} ms, alvo {:.1f} ms)",
+          avg_ms, max_ms, a.slip_boosts, a.slip_5_20, a.slip_gt_20, double(trabalho) / 1e6, double(periodo_ns) / 1e6,
           double(a.target_ns) / 1e6);
     }
     a.reports = 0;
     a.slip_boosts = 0;
+    a.slip_5_20 = 0;
+    a.slip_gt_20 = 0;
     a.cpu_failures = 0;
     a.sum_reported_ns = 0;
     a.max_reported_ns = 0;
